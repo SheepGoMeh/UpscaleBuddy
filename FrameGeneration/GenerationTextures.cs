@@ -15,6 +15,18 @@ internal sealed unsafe class GenerationTextures(Bridge bridge, uint width, uint 
 	private readonly Twin?[] outputs = new Twin?[5];
 	private ulong frameId;
 
+	/// <summary>The arguments of Record for one frame</summary>
+	private struct RecordState
+	{
+		public IFrameGenerator Generator;
+		public FrameInputs Frame;
+		public Input Scene, Depth, MotionVectors;
+		public Twin?[] Outputs;
+		public int Count;
+		public bool Reset;
+		public ulong FrameId;
+	}
+
 	public void Generate(IFrameGenerator generator, ID3D11DeviceContext* d3d11, in FrameInputs inputs, ReadOnlySpan<nint> results)
 	{
 		D3D11_TEXTURE2D_DESC depthDesc = Dx.GetDesc(inputs.Depth);
@@ -46,15 +58,17 @@ internal sealed unsafe class GenerationTextures(Bridge bridge, uint width, uint 
 			Bridge.Copy(d3d11, motionTwin.Texture11, inputs.MotionVectors, motionTwin.Input);
 		bridge.CopyDepth(d3d11, inputs.Depth, depthTwin, inputs.RenderWidth, inputs.RenderHeight);
 
-		FrameInputs frame = inputs;
-		bool reset = inputs.Reset || this.frameId == 0;
-		ulong id = ++this.frameId;
-		bridge.Execute(d3d11, list =>
+		RecordState state = new()
 		{
-			for (int i = 0; i < count; ++i)
+			Generator = generator, Frame = inputs, Scene = sceneTwin.Input, Depth = depthTwin.Input, MotionVectors = motionTwin.Input,
+			Outputs = this.outputs, Count = count, Reset = inputs.Reset || this.frameId == 0, FrameId = ++this.frameId,
+		};
+		bridge.Execute(d3d11, state, static (ID3D12GraphicsCommandList* list, in RecordState s) =>
+		{
+			for (int i = 0; i < s.Count; ++i)
 			{
-				GenerationResources resources = new(sceneTwin.Input, depthTwin.Input, motionTwin.Input, this.outputs[i]!.Input, count, i + 1);
-				generator.Record(list, frame, resources, reset, id);
+				GenerationResources resources = new(s.Scene, s.Depth, s.MotionVectors, s.Outputs[i]!.Input, s.Count, i + 1);
+				s.Generator.Record(list, s.Frame, resources, s.Reset, s.FrameId);
 			}
 		}, false);
 

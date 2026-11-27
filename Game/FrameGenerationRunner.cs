@@ -157,6 +157,9 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 	/// </summary>
 	public int GenerateBatch(ID3D11DeviceContext* context, KernelTexture* scene, ReadOnlySpan<nint> outputs)
 	{
+#if DEBUG
+		using PerfLog.Scope perf = PerfLog.Measure(PerfLog.Probe.FrameGenerationSync);
+#endif
 		if (outputs.IsEmpty || !this.TakeInputs(scene, out FrameInputs inputs))
 			return 0;
 
@@ -226,6 +229,9 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 	public GenerationTicket? Submit(ID3D11DeviceContext* context, KernelTexture* scene, KernelTexture* ui, bool uiDrawn, in FinishConstants finish,
 		int lutIndex)
 	{
+#if DEBUG
+		using PerfLog.Scope perf = PerfLog.Measure(PerfLog.Probe.FrameGenerationSubmit);
+#endif
 		if (!this.TakeInputs(scene, out FrameInputs inputs))
 			return null;
 

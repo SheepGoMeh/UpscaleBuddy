@@ -29,8 +29,6 @@ internal sealed unsafe class GenerationTextures(Bridge bridge, uint width, uint 
 
 	public void Generate(IFrameGenerator generator, ID3D11DeviceContext* d3d11, in FrameInputs inputs, ReadOnlySpan<nint> results)
 	{
-		D3D11_TEXTURE2D_DESC depthDesc = Dx.GetDesc(inputs.Depth);
-		D3D11_TEXTURE2D_DESC motionDesc = Dx.GetDesc(inputs.MotionVectors);
 		Twin sceneTwin = this.scene ??= bridge.CreateTwin(DXGI_FORMAT_B8G8R8A8_UNORM, width, height);
 		int count = results.Length;
 		if (count < this.outputs.Length && this.outputs[count] != null)
@@ -40,17 +38,21 @@ internal sealed unsafe class GenerationTextures(Bridge bridge, uint width, uint 
 		}
 		for (int i = 0; i < count; ++i)
 			this.outputs[i] ??= bridge.CreateTwin(DXGI_FORMAT_B8G8R8A8_UNORM, width, height);
-		Twin depthTwin = this.depth ??= bridge.CreateTwin(DXGI_FORMAT_R32_FLOAT, depthDesc.Width, depthDesc.Height);
+		Twin depthTwin = this.depth ??= bridge.CreateTwinLike(inputs.Depth, DXGI_FORMAT_R32_FLOAT);
 		Twin? directMotion = bridge.Direct(inputs.MotionVectors);
-		if (directMotion == null && this.motionVectors is { } old &&
-			(old.Input.Width != motionDesc.Width || old.Input.Height != motionDesc.Height || old.Input.Format != motionDesc.Format))
+		if (directMotion == null && this.motionVectors is { } old)
 		{
-			bridge.WaitIdle();
-			Bridge.Release(old);
-			this.motionVectors = null;
+			// The size can change, so compare it with the twin's. The description is read only when there is a twin to compare.
+			D3D11_TEXTURE2D_DESC motionDesc = Dx.GetDesc(inputs.MotionVectors);
+			if (old.Input.Width != motionDesc.Width || old.Input.Height != motionDesc.Height || old.Input.Format != motionDesc.Format)
+			{
+				bridge.WaitIdle();
+				Bridge.Release(old);
+				this.motionVectors = null;
+			}
 		}
 
-		Twin motionTwin = directMotion ?? (this.motionVectors ??= bridge.CreateTwin(motionDesc.Format, motionDesc.Width, motionDesc.Height));
+		Twin motionTwin = directMotion ?? (this.motionVectors ??= bridge.CreateTwinLike(inputs.MotionVectors));
 
 		// D3D11 copies the inputs into the twins, unless D3D12 reads them directly
 		Bridge.Copy(d3d11, sceneTwin.Texture11, inputs.Scene, sceneTwin.Input);

@@ -30,6 +30,9 @@ public sealed unsafe class Presenter: IDisposable
 	private const int DeviceRemoved = unchecked((int)0x887A0005);
 	private const int DeviceReset = unchecked((int)0x887A0007);
 
+	// IID_UnwrappedObject in ReShade's com_utils.hpp
+	private static readonly Guid ReShadeUnwrappedObject = new("7F2C9A11-3B4E-4D6A-812F-5E9CD37A1B42");
+
 	private delegate byte CallbackDelegate(void* context);
 
 	private readonly UiLayer uiLayer;
@@ -478,7 +481,7 @@ public sealed unsafe class Presenter: IDisposable
 			{
 				ID3D11DeviceContext* immediate;
 				d3dDevice->GetImmediateContext(&immediate);
-				this.context = immediate;
+				this.context = Unwrapped(immediate);
 				ID3D11Multithread* multithread = Dx.Query<ID3D11Multithread>(this.context);
 				multithread->SetMultithreadProtected(true);
 				multithread->Release();
@@ -530,6 +533,23 @@ public sealed unsafe class Presenter: IDisposable
 		this.thread = new Thread(this.Run) { Name = "UpscaleBuddy presenter", IsBackground = true, Priority = ThreadPriority.Highest };
 		this.thread.Start();
 		return true;
+	}
+
+	/// <summary>
+	/// Returns the real D3D11 context that ReShade's proxy wraps. Without ReShade, returns the argument. The method
+	/// releases the reference of the argument, and the caller owns the returned reference.
+	/// ReShade's proxy sends add-on events outside the D3D11 lock. ReShade's Generic Depth add-on is not safe for draws
+	/// from two threads. The presenter thread draws while the render thread draws.
+	/// </summary>
+	private static ID3D11DeviceContext* Unwrapped(ID3D11DeviceContext* context)
+	{
+		Guid iid = ReShadeUnwrappedObject;
+		ID3D11DeviceContext* unwrapped;
+		if (context->QueryInterface(&iid, (void**)&unwrapped).FAILED)
+			return context;
+
+		context->Release();
+		return unwrapped;
 	}
 
 	private static ID3D11RenderTargetView* CreateView(ID3D11Device* device, ID3D11Texture2D* texture)

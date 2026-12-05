@@ -30,6 +30,7 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 
 	// Only the render thread uses these fields. Each device has one bridge, one calibration and one LUT set.
 	private Bridge? asyncBridge;
+	private FinishMeasurement? measurement;
 	private FinishCalibrationResult? calibration;
 	private ColorFilterLuts? luts;
 	private AsyncGenerator? asyncGenerator;
@@ -37,6 +38,7 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 	private GenerationTicket? pendingTicket;
 
 	// The render thread writes these fields. UpdateMode reads them.
+	private volatile bool measured;
 	private volatile bool calibrationFailed;
 	private volatile bool lutsMissing;
 	private volatile bool asyncFailed;
@@ -48,6 +50,11 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 
 	/// <summary>UpdateMode sets this value.</summary>
 	public bool Async { get; private set; }
+
+	/// <summary>
+	/// UpdateMode sets this value. While it is true, Generate measures one time, makes no generator and returns false.
+	/// </summary>
+	public bool Deciding { get; private set; }
 
 	/// <summary>The value is a running average. It is 0 when no async generator exists.</summary>
 	public double AsyncQueueMs => this.asyncGenerator?.RecordedMs ?? 0;
@@ -72,15 +79,24 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 	public void Skip() => Interlocked.Exchange(ref this.skipped, 1);
 
 	/// <summary>Call on the main thread, before the UI pass.</summary>
-	public void UpdateMode(bool presenterUsable)
+	public void UpdateMode(bool presenterUsable, bool presenterProbing)
 	{
 		bool filterOn = UiLayer.ToneParameters().Strength > 0;
-		string? reason = this.asyncFailed
-			? "async generation failed"
+		this.Deciding = !this.asyncFailed && Undecided(configuration.FrameGenerationQueue, presenterProbing, presenterUsable, this.measured);
+		string? reason = this.Deciding ? null
+			: this.asyncFailed ? "async generation failed"
 			: AsyncBlocker(configuration.FrameGenerationQueue, presenterUsable, !this.calibrationFailed, !this.lutsMissing, filterOn);
 		this.SynchronousReason = reason;
-		this.Async = reason == null;
+		this.Async = !this.Deciding && reason == null;
 	}
+
+	/// <summary>
+	/// True when the queue setting allows async generation and the presenter probe has no result. True also when the
+	/// presenter is usable and the finish measurement has no result. While the value is true, the runner makes no
+	/// generator. So it does not make a synchronous generator and bridge before it knows if async generation applies.
+	/// </summary>
+	public static bool Undecided(FrameGenerationQueue queue, bool presenterProbing, bool presenterUsable, bool measured) =>
+		queue != FrameGenerationQueue.Synchronous && (presenterProbing || (presenterUsable && !measured));
 
 	public static bool AsyncAllowed(FrameGenerationQueue queue, bool presenterUsable, bool calibrated, bool lutsReady, bool filterOn) =>
 		AsyncBlocker(queue, presenterUsable, calibrated, lutsReady, filterOn) == null;
@@ -101,7 +117,7 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 
 	/// <summary>
 	/// Generates the frame between the previous scene and this one into output. Returns false when there is nothing to
-	/// generate from
+	/// generate from, or while Deciding is true.
 	/// </summary>
 	public bool Generate(ID3D11DeviceContext* context, KernelTexture* scene, KernelTexture* output)
 	{
@@ -111,6 +127,13 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 		this.ReleaseAsyncGenerator();
 		try
 		{
+			if (this.Deciding)
+			{
+				this.Measure(context);
+				this.Status = "Starting";
+				return false;
+			}
+
 			this.Fit(context, scene->ActualWidth, scene->ActualHeight, inputs);
 			this.generator!.Generate(context, inputs, (ID3D11Texture2D*)output->D3D11Texture2D);
 			this.Status = $"On, {this.generator.Name}";
@@ -261,15 +284,11 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 		context->GetDevice(&device);
 		try
 		{
-			this.asyncBridge ??= new Bridge(device, QueueKind.Compute);
-			if (this.calibration == null)
-			{
-				this.calibration = FinishCalibration.Run(device, context, this.asyncBridge.Device12, this.asyncBridge.Queue);
-				this.calibrationFailed = !this.calibration.Passed;
-				if (this.calibrationFailed)
-					Service.PluginLog.Warning($"Async frame generation is off: {this.calibration.Reason}");
-			}
+			if (this.measurement == null)
+				return false;
 
+			this.asyncBridge ??= new Bridge(device, QueueKind.Compute);
+			this.calibration ??= FinishCalibration.CreateResources(this.measurement, this.asyncBridge.Device12, this.asyncBridge.Queue);
 			if (this.luts == null)
 			{
 				this.luts = new ColorFilterLuts(this.asyncBridge.Device12, this.asyncBridge.Queue, path => Service.DataManager.GetFile(path)?.Data);
@@ -277,9 +296,6 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 				if (this.lutsMissing)
 					Service.PluginLog.Warning("The colour filter's LUTs did not load, frame generation stays synchronous with the colour filter on");
 			}
-
-			if (!this.calibration.Passed)
-				return false;
 
 			this.asyncGenerator = new AsyncGenerator(this.asyncBridge, this.calibration, this.luts, sceneWidth, sceneHeight, depth.Width, depth.Height,
 				inputs.InfiniteFar);
@@ -293,6 +309,32 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 		{
 			device->Release();
 		}
+	}
+
+	/// <summary>
+	/// Measures the UI blend and the render target conversion of this device, one time for each start of frame
+	/// generation. Makes no D3D12 object.
+	/// </summary>
+	private void Measure(ID3D11DeviceContext* context)
+	{
+		if (this.measured)
+			return;
+
+		ID3D11Device* device;
+		context->GetDevice(&device);
+		try
+		{
+			this.measurement = FinishCalibration.Measure(device, context, out string reason);
+			this.calibrationFailed = this.measurement == null;
+			if (this.calibrationFailed)
+				Service.PluginLog.Warning($"Async frame generation is off: {reason}");
+		}
+		finally
+		{
+			device->Release();
+		}
+
+		this.measured = true;
 	}
 
 	private void Release(string? status)
@@ -329,6 +371,8 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 		this.luts = null;
 		this.calibration?.Dispose();
 		this.calibration = null;
+		this.measurement = null;
+		this.measured = false;
 		this.asyncBridge?.Dispose();
 		this.asyncBridge = null;
 	}

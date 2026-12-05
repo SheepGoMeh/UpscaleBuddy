@@ -16,13 +16,18 @@ using static TerraFX.Interop.Windows.Windows;
 namespace UpscaleBuddy.Game;
 
 /// <summary>
+/// The output of FinishCalibration.Measure. BlendLut is 256^3 bytes (x = destination, y = source, z = source alpha).
+/// Thresholds holds, for each k in 0..254, the smallest float that a render target converts to k + 1 or more, as
+/// float bits.
+/// </summary>
+public sealed record FinishMeasurement(byte[] BlendLut, uint[] Thresholds);
+
+/// <summary>
 /// BlendLut is a 256^3 R8_UINT texture for the blend texture of Shaders/finish.hlsl. Thresholds is the float buffer
 /// for Unorm8 in Shaders/finish.hlsl.
 /// </summary>
 public sealed unsafe class FinishCalibrationResult: IDisposable
 {
-	public bool Passed;
-	public string Reason = "";
 	public ID3D12Resource* BlendLut;
 	public ID3D12Resource* Thresholds;
 
@@ -36,8 +41,9 @@ public sealed unsafe class FinishCalibrationResult: IDisposable
 }
 
 /// <summary>
-/// Measures LayerBlend into BlendLut, and the render target conversion of this device into Thresholds. Call one time
-/// for each device, on the render thread, with the game's immediate context.
+/// Measures LayerBlend and the render target conversion of this device. Measure uses only D3D11 objects, so the plugin
+/// can measure before it makes a D3D12 bridge. CreateResources then uploads the measurement to D3D12. Call Measure on
+/// the render thread, with the game's immediate context.
 /// </summary>
 public static unsafe class FinishCalibration
 {
@@ -46,29 +52,26 @@ public static unsafe class FinishCalibration
 	private const uint Candidates = 4096;
 	private const uint OneBits = 0x3F800000;
 
-	public static FinishCalibrationResult Run(ID3D11Device* device, ID3D11DeviceContext* context, ID3D12Device* device12, ID3D12CommandQueue* queue)
+	/// <summary>Returns null with a reason when the finish pass cannot match this device.</summary>
+	public static FinishMeasurement? Measure(ID3D11Device* device, ID3D11DeviceContext* context, out string reason)
 	{
-		FinishCalibrationResult result = new();
 		using LayerBlend blend = new();
 		byte[]? lut = MeasureBlend(device, context, blend);
 		if (lut == null)
 		{
-			result.Reason = "the UI blend differs per channel";
-			return result;
+			reason = "the UI blend differs per channel";
+			return null;
 		}
 
-		uint[]? thresholds = MeasureThresholds(device, context, blend, out string reason);
-		if (thresholds == null)
-		{
-			result.Reason = reason;
-			return result;
-		}
-
-		result.BlendLut = Upload.Texture3D(device12, queue, DXGI_FORMAT_R8_UINT, 256, lut, 1);
-		result.Thresholds = Upload.Buffer(device12, MemoryMarshal.AsBytes(thresholds.AsSpan()));
-		result.Passed = true;
-		return result;
+		uint[]? thresholds = MeasureThresholds(device, context, blend, out reason);
+		return thresholds == null ? null : new FinishMeasurement(lut, thresholds);
 	}
+
+	public static FinishCalibrationResult CreateResources(FinishMeasurement measurement, ID3D12Device* device12, ID3D12CommandQueue* queue) => new()
+	{
+		BlendLut = Upload.Texture3D(device12, queue, DXGI_FORMAT_R8_UINT, 256, measurement.BlendLut, 1),
+		Thresholds = Upload.Buffer(device12, MemoryMarshal.AsBytes(measurement.Thresholds.AsSpan())),
+	};
 
 	/// <summary>
 	/// For each k in 0..254, returns the smallest float that a render target converts to k + 1 or more, as float bits.

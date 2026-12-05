@@ -185,7 +185,7 @@ public unsafe class FramePacer: IDisposable
 		bool asyncFrame = game && this.frameGeneration.Async;
 		GenerationTicket? ticket = game ? this.frameGeneration.TakeTicket() : null;
 		if (game && generate)
-			this.frameGeneration.UpdateMode(threaded);
+			this.frameGeneration.UpdateMode(threaded, this.presenter.NeedsProbe(swapChain));
 		if (!(threaded && asyncFrame) && ticket is { } unused)
 		{
 			unused.Owner.Release(unused);

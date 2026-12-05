@@ -18,12 +18,29 @@ Texture3D<uint> blend : register(t3); // x = destination, y = source, z = source
 SamplerState lutSampler : register(s0);
 RWTexture2D<uint4> output : register(u0); // R8G8B8A8_UINT view
 
-// Emulates the float -> UNORM8 conversion of a render target. D3D allows 0.6 ULP, so FinishCalibration checks this
-// function on each device.
+// thresholds[k] is the smallest float that a render target of this device converts to k + 1 or more. FinishCalibration
+// measures the table.
+StructuredBuffer<float> thresholds : register(t4);
+
+// The float -> UNORM8 conversion of a render target. D3D allows 0.6 ULP of error and requires a nondecreasing
+// conversion. Thus the result is at most 1 from the rounded value, and the thresholds give the correction.
+uint Unorm8(float value)
+{
+	value = saturate(value);
+	uint k = (uint)floor(value * 255.0 + 0.5);
+	// && evaluates both sides, and a root SRV has no bounds check. Thus the code clamps both indices to 0..254.
+	float lower = thresholds[max(k, 1) - 1];
+	float upper = thresholds[min(k, 254)];
+	if (k > 0 && value < lower)
+		return k - 1;
+	if (k < 255 && value >= upper)
+		return k + 1;
+	return k;
+}
+
 uint4 Unorm8(float4 value)
 {
-	float4 half = asfloat(asuint(saturate(value)) & 0xFFFFE000u);
-	return (uint4)floor(half * 255.0 + 0.5);
+	return uint4(Unorm8(value.r), Unorm8(value.g), Unorm8(value.b), Unorm8(value.a));
 }
 
 [numthreads(8, 8, 1)]

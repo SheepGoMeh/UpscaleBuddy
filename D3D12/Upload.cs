@@ -79,4 +79,22 @@ public static unsafe class Upload
 			Dx.Release(buffer);
 		}
 	}
+
+	/// <summary>
+	/// Creates a buffer in the upload heap that holds data. The buffer stays in GENERIC_READ state for its lifetime. Use
+	/// it for small data that shaders read.
+	/// </summary>
+	public static ID3D12Resource* Buffer(ID3D12Device* device, ReadOnlySpan<byte> data)
+	{
+		D3D12_HEAP_PROPERTIES uploadHeap = new(D3D12_HEAP_TYPE_UPLOAD);
+		D3D12_RESOURCE_DESC desc = D3D12_RESOURCE_DESC.Buffer((ulong)data.Length);
+		ID3D12Resource* buffer;
+		ThrowIfFailed(device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, null,
+			__uuidof<ID3D12Resource>(), (void**)&buffer));
+		byte* mapped;
+		ThrowIfFailed(buffer->Map(0, null, (void**)&mapped));
+		data.CopyTo(new Span<byte>(mapped, data.Length));
+		buffer->Unmap(0, null);
+		return buffer;
+	}
 }

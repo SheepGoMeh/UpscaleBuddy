@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Runtime.InteropServices;
 
 using TerraFX.Interop.DirectX;
 
@@ -14,28 +15,36 @@ using static TerraFX.Interop.Windows.Windows;
 
 namespace UpscaleBuddy.Game;
 
-/// <summary>BlendLut is a 256^3 R8_UINT texture for the blend texture of Shaders/finish.hlsl.</summary>
+/// <summary>
+/// BlendLut is a 256^3 R8_UINT texture for the blend texture of Shaders/finish.hlsl. Thresholds is the float buffer
+/// for Unorm8 in Shaders/finish.hlsl.
+/// </summary>
 public sealed unsafe class FinishCalibrationResult: IDisposable
 {
 	public bool Passed;
 	public string Reason = "";
 	public ID3D12Resource* BlendLut;
+	public ID3D12Resource* Thresholds;
 
 	public void Dispose()
 	{
 		Dx.Release(this.BlendLut);
+		Dx.Release(this.Thresholds);
 		this.BlendLut = null;
+		this.Thresholds = null;
 	}
 }
 
 /// <summary>
-/// Measures LayerBlend into BlendLut. Compares the render target conversion of this device with Unorm8 in
-/// Shaders/finish.hlsl. Call one time for each device, on the render thread, with the game's immediate context.
+/// Measures LayerBlend into BlendLut, and the render target conversion of this device into Thresholds. Call one time
+/// for each device, on the render thread, with the game's immediate context.
 /// </summary>
 public static unsafe class FinishCalibration
 {
 	private const uint Size = 4096;
 	private const uint Thresholds = 255;
+	private const uint Candidates = 4096;
+	private const uint OneBits = 0x3F800000;
 
 	public static FinishCalibrationResult Run(ID3D11Device* device, ID3D11DeviceContext* context, ID3D12Device* device12, ID3D12CommandQueue* queue)
 	{
@@ -48,73 +57,133 @@ public static unsafe class FinishCalibration
 			return result;
 		}
 
-		foreach (DXGI_FORMAT format in new[] { DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM })
+		uint[]? thresholds = MeasureThresholds(device, context, blend, out string reason);
+		if (thresholds == null)
 		{
-			if (!MatchesModel(MeasureThresholds(device, context, blend, format)))
-			{
-				result.Reason = $"the render target conversion ({format}) differs from the finish pass model";
-				return result;
-			}
+			result.Reason = reason;
+			return result;
 		}
 
 		result.BlendLut = Upload.Texture3D(device12, queue, DXGI_FORMAT_R8_UINT, 256, lut, 1);
+		result.Thresholds = Upload.Buffer(device12, MemoryMarshal.AsBytes(thresholds.AsSpan()));
 		result.Passed = true;
 		return result;
 	}
 
 	/// <summary>
-	/// For each k in 0..254, returns the smallest float that Unorm8 in finish.hlsl converts to k + 1, as float bits.
-	/// Unorm8 truncates to fp16, so each threshold is an fp16 value.
+	/// For each k in 0..254, returns the smallest float that a render target converts to k + 1 or more, as float bits.
+	/// Unorm8 in Shaders/finish.hlsl cannot represent some conversions. Returns null with a reason for these: a
+	/// conversion that differs per channel or per format, that decreases, or that is more than 1 from rounding.
 	/// </summary>
-	public static uint[] ModelThresholds()
+	public static uint[]? MeasureThresholds(ID3D11Device* device, ID3D11DeviceContext* context, LayerBlend blend, out string reason)
 	{
-		uint[] thresholds = new uint[Thresholds];
-		uint k = 0;
-		for (ushort bits = 0; bits <= 0x3C00 && k < Thresholds; bits++)
+		uint[]? measured = null;
+		foreach (DXGI_FORMAT format in new[] { DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM })
 		{
-			float value = (float)BitConverter.UInt16BitsToHalf(bits);
-			uint converted = (uint)MathF.Floor((value * 255.0f) + 0.5f);
-			while (k < Thresholds && converted >= k + 1)
-				thresholds[k++] = BitConverter.SingleToUInt32Bits(value);
+			uint[]? thresholds = SearchThresholds(device, context, blend, format);
+			if (thresholds == null)
+			{
+				reason = $"the render target conversion ({format}) differs per channel or decreases";
+				return null;
+			}
+
+			if (measured != null && !thresholds.SequenceEqual(measured))
+			{
+				reason = "the render target conversion differs between formats";
+				return null;
+			}
+
+			measured = thresholds;
 		}
 
-		return thresholds;
-	}
-
-	public static bool MatchesModel(uint[] thresholds) => thresholds.SequenceEqual(ModelThresholds());
-
-	/// <summary>
-	/// Returns the model threshold for each k where the target converts the threshold to k + 1 and the float below it
-	/// to k. Returns 0 for the other k. The conversion is monotonic, so a match means that the device threshold is the
-	/// model threshold.
-	/// </summary>
-	private static uint[] MeasureThresholds(ID3D11Device* device, ID3D11DeviceContext* context, LayerBlend blend, DXGI_FORMAT format)
-	{
-		uint[] model = ModelThresholds();
-		float[] values = new float[Thresholds * 2];
-		for (int k = 0; k < Thresholds; k++)
+		if (!WithinOneOfRounding(measured!))
 		{
-			values[k * 2] = BitConverter.UInt32BitsToSingle(model[k]);
-			values[(k * 2) + 1] = BitConverter.UInt32BitsToSingle(model[k] - 1);
+			reason = "the render target conversion is more than 1 from rounding";
+			return null;
 		}
 
-		ID3D11Texture2D* source;
-		fixed (float* data = values)
-			source = Dx.CreateTexture(device, Thresholds * 2, 1, DXGI_FORMAT_R32_FLOAT, 1, (uint)D3D11_BIND_SHADER_RESOURCE, data, Thresholds * 2 * 4);
-		byte[] bytes = DrawAndRead(device, context, blend, format, Thresholds * 2, 1, source, null, false);
-		source->Release();
-
-		int red = format == DXGI_FORMAT_B8G8R8A8_UNORM ? 2 : 0;
-		uint[] measured = new uint[Thresholds];
-		for (int k = 0; k < Thresholds; k++)
-		{
-			bool upper = bytes[(k * 2 * 4) + red] == k + 1;
-			bool lower = bytes[(((k * 2) + 1) * 4) + red] == k;
-			measured[k] = upper && lower ? model[k] : 0;
-		}
-
+		reason = "";
 		return measured;
 	}
+
+	/// <summary>
+	/// Searches each threshold between low and high. Low converts to k or less, and high converts to k + 1 or more.
+	/// Each draw tests Candidates floats for every k. Nonnegative floats order like their bits, so each draw divides
+	/// each interval by Candidates + 1. Returns null when the channels differ or the conversion decreases.
+	/// </summary>
+	private static uint[]? SearchThresholds(ID3D11Device* device, ID3D11DeviceContext* context, LayerBlend blend, DXGI_FORMAT format)
+	{
+		uint[] low = new uint[Thresholds];
+		uint[] high = new uint[Thresholds];
+		Array.Fill(high, OneBits);
+		float[] values = new float[Candidates * Thresholds * 4];
+		while (Enumerable.Range(0, (int)Thresholds).Any(k => high[k] - low[k] > 1))
+		{
+			for (uint k = 0; k < Thresholds; k++)
+			for (uint i = 0; i < Candidates; i++)
+				values.AsSpan((int)(((k * Candidates) + i) * 4), 4).Fill(BitConverter.UInt32BitsToSingle(Candidate(low[k], high[k], i)));
+
+			ID3D11Texture2D* source;
+			fixed (float* data = values)
+				source = Dx.CreateTexture(device, Candidates, Thresholds, DXGI_FORMAT_R32G32B32A32_FLOAT, 1, (uint)D3D11_BIND_SHADER_RESOURCE, data,
+					Candidates * 16);
+			byte[] bytes = DrawAndRead(device, context, blend, format, Candidates, Thresholds, source, null, false);
+			source->Release();
+
+			for (uint k = 0; k < Thresholds; k++)
+			{
+				uint below = low[k], above = high[k];
+				bool reached = false;
+				for (uint i = 0; i < Candidates; i++)
+				{
+					ReadOnlySpan<byte> texel = bytes.AsSpan((int)(((k * Candidates) + i) * 4), 4);
+					if (texel[1] != texel[0] || texel[2] != texel[0] || texel[3] != texel[0])
+						return null;
+
+					uint bits = Candidate(low[k], high[k], i);
+					if (texel[0] > k)
+					{
+						reached = true;
+						above = Math.Min(above, bits);
+					}
+					else if (reached)
+						return null;
+					else
+						below = bits;
+				}
+
+				low[k] = below;
+				high[k] = above;
+			}
+		}
+
+		return high;
+	}
+
+	/// <summary>
+	/// The candidates do not decrease as i increases. When high - low is at most Candidates + 1, they include every bit
+	/// pattern between low and high.
+	/// </summary>
+	private static uint Candidate(uint low, uint high, uint i) => low + (uint)((ulong)(high - low) * (i + 1) / (Candidates + 1));
+
+	/// <summary>
+	/// Unorm8 starts from floor(value * 255 + 0.5) and corrects it by at most 1. For each k, checks that the first float
+	/// that converts to k rounds to k - 1 or more, and that the last such float rounds to k + 1 or less.
+	/// </summary>
+	private static bool WithinOneOfRounding(uint[] thresholds)
+	{
+		for (uint k = 0; k <= Thresholds; k++)
+		{
+			float first = k == 0 ? 0.0f : BitConverter.UInt32BitsToSingle(thresholds[k - 1]);
+			float last = k == Thresholds ? 1.0f : BitConverter.UInt32BitsToSingle(thresholds[k] - 1);
+			if (Rounded(first) + 1 < k || Rounded(last) > k + 1)
+				return false;
+		}
+
+		return true;
+	}
+
+	private static float Rounded(float value) => MathF.Floor((value * 255.0f) + 0.5f);
 
 	/// <summary>
 	/// Draws every (destination d, source s, source alpha a) through LayerBlend into a B8G8R8A8 target. Texel x is

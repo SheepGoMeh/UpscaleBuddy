@@ -172,7 +172,8 @@ public sealed unsafe class AsyncGenerator: IDisposable
 				GenerationResources resources = new(slot.Scene!.Input, slot.Depth!.Input, slot.MotionVectors!.Input, slot.Generated!.Input);
 				FinishResources finishResources = new(slot.Generated.Input.Resource,
 					(job.Finish.Flags & FinishConstants.UiDrawn) != 0 ? slot.Ui!.Input.Resource : null,
-					job.Finish.Strength > 0 ? this.luts.For(job.LutIndex) : null, this.calibration.BlendLut, slot.Finished!.Input.Resource);
+					job.Finish.Strength > 0 ? this.luts.For(job.LutIndex) : null, this.calibration.BlendLut, this.calibration.Thresholds,
+					slot.Finished!.Input.Resource);
 				FinishConstants constants = job.Finish;
 				this.bridge.SubmitAsync(job.Input, job.Output, list =>
 				{

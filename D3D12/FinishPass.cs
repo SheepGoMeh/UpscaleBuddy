@@ -23,12 +23,13 @@ namespace UpscaleBuddy.D3D12;
 /// All textures are in COMMON state before and after the pass. Ui and Lut can be null.
 /// </summary>
 public readonly unsafe struct FinishResources(ID3D12Resource* scene, ID3D12Resource* ui, ID3D12Resource* lut, ID3D12Resource* blendLut,
-	ID3D12Resource* output)
+	ID3D12Resource* thresholds, ID3D12Resource* output)
 {
 	public readonly ID3D12Resource* Scene = scene; // B8G8R8A8_UNORM
 	public readonly ID3D12Resource* Ui = ui; // B8G8R8A8_UNORM, premultiplied
 	public readonly ID3D12Resource* Lut = lut; // 16^3 colour filter LUT
 	public readonly ID3D12Resource* BlendLut = blendLut; // 256^3 R8_UINT, from FinishCalibration
+	public readonly ID3D12Resource* Thresholds = thresholds; // 255 floats in the upload heap, from FinishCalibration
 	public readonly ID3D12Resource* Output = output; // R8G8B8A8_TYPELESS with UAV access
 }
 
@@ -63,10 +64,11 @@ public sealed unsafe class FinishPass: IDisposable
 			D3D12_DESCRIPTOR_RANGE* ranges = stackalloc D3D12_DESCRIPTOR_RANGE[2];
 			ranges[0] = new D3D12_DESCRIPTOR_RANGE(D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0);
 			ranges[1] = new D3D12_DESCRIPTOR_RANGE(D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0);
-			D3D12_ROOT_PARAMETER* parameters = stackalloc D3D12_ROOT_PARAMETER[3];
+			D3D12_ROOT_PARAMETER* parameters = stackalloc D3D12_ROOT_PARAMETER[4];
 			D3D12_ROOT_PARAMETER.InitAsConstants(ref parameters[0], 4, 0);
 			D3D12_ROOT_PARAMETER.InitAsDescriptorTable(ref parameters[1], 1, &ranges[0]);
 			D3D12_ROOT_PARAMETER.InitAsDescriptorTable(ref parameters[2], 1, &ranges[1]);
+			D3D12_ROOT_PARAMETER.InitAsShaderResourceView(ref parameters[3], 4);
 
 			// The game's sLUT sampler (key 618) uses MIN_MAG_LINEAR_MIP_POINT, clamp, and LOD 0 to 0.
 			D3D12_STATIC_SAMPLER_DESC sampler = new()
@@ -75,7 +77,7 @@ public sealed unsafe class FinishPass: IDisposable
 				AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP, MaxAnisotropy = 1, ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER, MinLOD = 0, MaxLOD = 0,
 				ShaderRegister = 0, ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL,
 			};
-			D3D12_ROOT_SIGNATURE_DESC rootDesc = new(3, parameters, 1, &sampler);
+			D3D12_ROOT_SIGNATURE_DESC rootDesc = new(4, parameters, 1, &sampler);
 			ID3DBlob* serialized;
 			ID3DBlob* errors = null;
 			HRESULT result = D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, &errors);
@@ -138,6 +140,7 @@ public sealed unsafe class FinishPass: IDisposable
 		list->SetComputeRoot32BitConstants(0, 4, values, 0);
 		list->SetComputeRootDescriptorTable(1, this.Gpu(first));
 		list->SetComputeRootDescriptorTable(2, this.Gpu(first + 4));
+		list->SetComputeRootShaderResourceView(3, resources.Thresholds->GetGPUVirtualAddress());
 		D3D12_RESOURCE_DESC desc = resources.Output->GetDesc();
 		list->Dispatch((uint)((desc.Width + 7) / 8), (desc.Height + 7) / 8, 1);
 	}

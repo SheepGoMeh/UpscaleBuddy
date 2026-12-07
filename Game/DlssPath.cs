@@ -28,7 +28,7 @@ namespace UpscaleBuddy.Game;
 
 /// <summary>
 /// Runs FSR through the game's DLSS path. It replaces the statically linked NGX calls.
-/// It is only active while the game's upscaler setting is AMD FSR.
+/// Native DLSS keeps the game's NGX session.
 /// </summary>
 public unsafe class DlssPath: IDisposable
 {
@@ -61,6 +61,7 @@ public unsafe class DlssPath: IDisposable
 	private const int StateFlagsOffset = 0x181; // bit 0 NGX initialized, bit 1 feature created
 	private const byte FlagNeedsCreate = 0x10; // At StateFlagsOffset: the game creates the feature again (IDA)
 	private const int FeatureSuperSampling = 1; // NVSDK_NGX_Feature_SuperSampling
+	private const int NgxQualityDlaa = 5;
 	private const int ParametersOffset = 0x158;
 	private const int FeatureOffset = 0x160;
 
@@ -107,6 +108,7 @@ public unsafe class DlssPath: IDisposable
 	private readonly Hook<HandleDelegate>? destroyParametersHook;
 	private readonly Hook<HandleDelegate>? shutdownHook;
 	private readonly Hook<RenderSizeDelegate>? renderSizeHook;
+	private readonly Hook<Dlss.Delegates.UpdateSettings>? nativeSettingsHook;
 	private readonly SharedTargets? sharedTargets;
 	private readonly delegate* unmanaged<ulong, ulong, ulong, nint> memAlloc;
 	private readonly delegate* unmanaged<nint, nint> dlssObjectCtor;
@@ -159,6 +161,11 @@ public unsafe class DlssPath: IDisposable
 	// The game's own NGX runs. The create hook sets the DLSS preset. The evaluate hook reads the frame's inputs for frame
 	// generation.
 	private volatile bool nativeHooked;
+	private GraphicsConfig* nativeQualityOwner;
+	private DlssQualityPreset savedNativeQuality;
+	private DlssQualityPreset ownedNativeQuality;
+	private volatile int fixedNgxMode = -1;
+	private ulong reportedNativeSize;
 
 	// The DLSS preset of the game's current feature
 	private DlssPreset appliedPreset;
@@ -217,6 +224,17 @@ public unsafe class DlssPath: IDisposable
 		// Optional. Without it, the AMD DLL path copies its inputs.
 		if (this.Available)
 		{
+			try
+			{
+				if (Dlss.MemberFunctionPointers.QueryRenderSettings != null)
+					this.nativeSettingsHook = Service.GameInteropProvider.HookFromAddress<Dlss.Delegates.UpdateSettings>(
+						(nint)Dlss.MemberFunctionPointers.UpdateSettings, this.UpdateNativeSettings);
+			}
+			catch (Exception e)
+			{
+				Service.PluginLog.Warning(e, "Native DLSS size override unavailable");
+			}
+
 			try
 			{
 				this.sharedTargets = new SharedTargets();
@@ -331,34 +349,161 @@ public unsafe class DlssPath: IDisposable
 	}
 
 	/// <summary>
-	/// Framework thread. The game's own DLSS runs untouched, with its own setting, quality and DLAA choice.
-	/// The evaluate hook only reads the frame's inputs for frame generation.
+	/// Framework thread. Native DLSS uses the game's quality selector and feature lifetime.
 	/// </summary>
 	private void UpdateNative(bool selected)
 	{
-		bool run = selected && this.configuration.Mode != UpscaleMode.Off && this.state == State.Idle && GameSettingIsDlss();
-		if (run)
-			this.SampleCamera();
-		if (run && this.nativeHooked && this.appliedPreset != this.configuration.DlssPreset)
-			this.RecreateNativeFeature();
+		UpscaleMode mode = this.configuration.EffectiveNativeDlssMode;
+		bool run = selected && mode != UpscaleMode.Off && this.state == State.Idle && GameSettingIsDlss();
+		bool started = run && !this.nativeHooked;
+		if (run != this.nativeHooked)
+		{
+			if (run)
+				this.nativeHooked = true;
+			Toggle(this.createHook, run);
+			Toggle(this.evaluateHook, run);
+			this.nativeHooked = run;
+			this.frameReady = false;
+			this.OutputWidth = 0;
+		}
 
-		if (run == this.nativeHooked)
+		var quality = run ? NativeQuality(mode) : null;
+		bool qualityChanged = this.SelectNativeQuality(quality?.Selector);
+		bool sizeChanged = this.SetNativeSizing(quality?.NgxMode ?? -1);
+		if (qualityChanged || sizeChanged)
+			RequestNativeReallocation();
+
+		if (!run)
 			return;
 
-		this.nativeHooked = run;
-		Toggle(this.createHook, run);
-		Toggle(this.evaluateHook, run);
-		this.frameReady = false;
-		if (run)
+		this.SampleCamera();
+		if (started || qualityChanged || sizeChanged)
 		{
+			this.frameReady = false;
+			this.OutputWidth = 0;
 			this.lastEvaluate = 0;
 			this.resetFrames = ResetFramesAfterStart;
-			this.Status = "On, NVIDIA DLSS (the game's own)";
+			this.Status = "Waiting for the game's DLSS evaluation";
+		}
+		if (!qualityChanged && !sizeChanged && this.appliedPreset != this.configuration.DlssPreset)
+			this.RecreateNativeFeature();
+	}
+
+	private bool SetNativeSizing(int ngxMode)
+	{
+		if (this.nativeSettingsHook is not { } hook || this.fixedNgxMode == ngxMode)
+			return false;
+
+		this.fixedNgxMode = ngxMode;
+		this.reportedNativeSize = 0;
+		if (hook.IsEnabled != (ngxMode >= 0))
+			Toggle(hook, ngxMode >= 0);
+		return true;
+	}
+
+	private bool UpdateNativeSettings(Dlss* dlss, uint* outputSize, bool update)
+	{
+		var original = this.nativeSettingsHook!.Original;
+		GraphicsConfig* graphics = GraphicsConfig.Instance();
+		PostEffectManager* manager = PostEffectManager.Instance();
+		Device* device = Device.Instance();
+		int ngxMode = this.fixedNgxMode;
+		if (!this.nativeHooked || ngxMode < 0 || dlss == null || manager == null || dlss != manager->Dlss || graphics == null ||
+			graphics->GraphicsRezoUpscaleType != UpscaleTypeDlss || device == null || outputSize == null ||
+			outputSize[0] == 0 || outputSize[1] == 0 || outputSize[0] != device->Width || outputSize[1] != device->Height ||
+			(dlss->Flags & DlssFlags.NgxInitialized) == 0 || (ngxMode != NgxQualityDlaa && !graphics->DynamicRezoActive))
+			return original(dlss, outputSize, update);
+
+		uint outputWidth = outputSize[0], outputHeight = outputSize[1];
+		if (dlss->QueriedOutputWidth != outputWidth || dlss->QueriedOutputHeight != outputHeight)
+			dlss->QueryRenderSettings(outputSize);
+		if ((dlss->QualityModes[ngxMode].Flags & Dlss.QualityModeFlags.Supported) == 0 ||
+			!dlss->RenderSettingsByMode.TryGetValuePointer(ngxMode, out Dlss.RenderSettings* sizes))
+			return original(dlss, outputSize, update);
+
+		Dlss.RenderSettings saved = *sizes;
+		uint height = ngxMode == NgxQualityDlaa ? outputHeight : saved.OptimalHeight;
+		if (height == 0 || height > outputHeight)
+			return original(dlss, outputSize, update);
+
+		// The game derives render width from height and the display aspect ratio.
+		uint width = (uint)((ulong)height * outputWidth / outputHeight);
+		if (width == 0)
+			return original(dlss, outputSize, update);
+
+		float scale = graphics->GraphicsRezoScale;
+		sizes->OptimalWidth = sizes->MinWidth = sizes->MaxWidth = width;
+		sizes->OptimalHeight = sizes->MinHeight = sizes->MaxHeight = height;
+		graphics->GraphicsRezoScale = (float)height / outputHeight;
+		bool succeeded;
+		try
+		{
+			succeeded = original(dlss, outputSize, update);
+		}
+		finally
+		{
+			graphics->GraphicsRezoScale = scale;
+			*sizes = saved;
+		}
+
+		ulong size = ((ulong)width << 32) | height;
+		if (succeeded && dlss->Applied.Mode == ngxMode && this.reportedNativeSize != size)
+		{
+			this.reportedNativeSize = size;
+			Service.PluginLog.Information($"Native DLSS mode {ngxMode}: fixed render size {width}x{height} at {outputWidth}x{outputHeight} output " +
+				$"(NVIDIA optimal {saved.OptimalWidth}x{saved.OptimalHeight}).");
+		}
+		return succeeded;
+	}
+
+	private static (DlssQualityPreset Selector, int NgxMode)? NativeQuality(UpscaleMode mode) => mode switch
+	{
+		UpscaleMode.NativeAa => (DlssQualityPreset.DLAA, NgxQualityDlaa),
+		UpscaleMode.Quality => (DlssQualityPreset.Quality, 2),
+		UpscaleMode.Balanced => (DlssQualityPreset.Balanced, 1),
+		UpscaleMode.Performance => (DlssQualityPreset.Performance, 0),
+		UpscaleMode.UltraPerformance => (DlssQualityPreset.UltraPerformance, 3),
+		_ => null,
+	};
+
+	private bool SelectNativeQuality(DlssQualityPreset? quality)
+	{
+		GraphicsConfig* graphics = GraphicsConfig.Instance();
+		if (this.nativeQualityOwner != graphics)
+			this.nativeQualityOwner = null;
+		if (graphics == null)
+			return false;
+
+		if (quality is { } requested && graphics->GraphicsRezoUpscaleType == UpscaleTypeDlss)
+		{
+			if (graphics->DlssQuality == requested)
+				return false;
+
+			if (this.nativeQualityOwner == null || graphics->DlssQuality != this.ownedNativeQuality)
+				this.savedNativeQuality = graphics->DlssQuality;
+			graphics->DlssQuality = this.ownedNativeQuality = requested;
+			this.nativeQualityOwner = graphics;
 		}
 		else
 		{
-			this.OutputWidth = 0;
+			bool restore = this.nativeQualityOwner != null && graphics->DlssQuality == this.ownedNativeQuality;
+			this.nativeQualityOwner = null;
+			if (!restore)
+				return false;
+
+			graphics->DlssQuality = this.savedNativeQuality;
 		}
+
+		return true;
+	}
+
+	// Use the game's normal resize callbacks to rebuild the render targets.
+	private static void RequestNativeReallocation()
+	{
+		GraphicsConfig* graphics = GraphicsConfig.Instance();
+		Device* device = Device.Instance();
+		if (graphics != null && graphics->GraphicsRezoUpscaleType == UpscaleTypeDlss && device != null && device->RequestResolutionChange == 0)
+			device->RequestResolutionChange = 1;
 	}
 
 	/// <summary>
@@ -375,7 +520,8 @@ public unsafe class DlssPath: IDisposable
 		this.effectMask.Configure(this.Running, this.configuration.EffectResponsiveness);
 		bool native = this.NativeDlssSupported && this.configuration.Upscaler == Upscaler.NvidiaDlss;
 		this.UpdateNative(native);
-		bool wanted = !native && this.configuration.Mode != UpscaleMode.Off && GameSettingIsFsr();
+		bool off = (native ? this.configuration.EffectiveNativeDlssMode : this.configuration.Mode) == UpscaleMode.Off;
+		bool wanted = !native && !off && GameSettingIsFsr();
 
 		// After a failed start or dispatch:
 		// - First, the plugin restarts the upscaler with a new D3D12 device and context.
@@ -404,7 +550,7 @@ public unsafe class DlssPath: IDisposable
 				this.Activate();
 				break;
 			case State.Active when !wanted:
-				this.BeginRelease(this.configuration.Mode == UpscaleMode.Off ? "Off" : "Off. Set the game's upscaling to AMD FSR to use it.");
+				this.BeginRelease(off ? "Off" : "Off. Set the game's upscaling to AMD FSR to use it.");
 				break;
 			case State.Active:
 				this.KeepActive();
@@ -416,7 +562,7 @@ public unsafe class DlssPath: IDisposable
 
 		if (this.state == State.Idle && !wanted && !this.nativeHooked)
 		{
-			this.Status = this.configuration.Mode == UpscaleMode.Off ? "Off" :
+			this.Status = off ? "Off" :
 				native ? "Off. Set the game's upscaling to NVIDIA DLSS to use it." : "Off. Set the game's upscaling to AMD FSR to use it.";
 		}
 	}
@@ -766,10 +912,13 @@ public unsafe class DlssPath: IDisposable
 	/// <summary>Framework thread. The game creates its DLSS feature again on a later frame.</summary>
 	private void RecreateNativeFeature()
 	{
+		PostEffectManager* manager = PostEffectManager.Instance();
+		Dlss* dlss = manager != null ? manager->Dlss : null;
+		if (dlss == null || (dlss->Flags & DlssFlags.FeatureCreated) == 0)
+			return;
+
 		this.appliedPreset = this.configuration.DlssPreset;
-		nint dlssObject = *(nint*)((byte*)PostEffectManager.Instance() + DlssObjectOffset);
-		if (dlssObject != 0)
-			*(byte*)(dlssObject + StateFlagsOffset) |= FlagNeedsCreate;
+		*(byte*)((byte*)dlss + StateFlagsOffset) |= FlagNeedsCreate;
 	}
 
 	/// <summary>
@@ -1019,7 +1168,13 @@ public unsafe class DlssPath: IDisposable
 
 		int result = this.evaluateHook!.Original(context, handle, parameterObject, progress);
 		if (result != NgxParameters.Success || parameterObject == 0)
+		{
+			this.frameReady = false;
+			this.OutputWidth = 0;
+			this.Status = result != NgxParameters.Success ? $"NVIDIA DLSS evaluation failed (0x{result:X8})" :
+				"Waiting for the game's DLSS parameters";
 			return result;
+		}
 
 		long now = Stopwatch.GetTimestamp();
 		float frameTime = this.lastEvaluate == 0 ? 16.6f : (float)((now - this.lastEvaluate) * 1000.0 / Stopwatch.Frequency);
@@ -1039,6 +1194,18 @@ public unsafe class DlssPath: IDisposable
 		this.OutputWidth = outputDesc.Width;
 		this.OutputHeight = outputDesc.Height;
 		this.reShadeDepth.Stretch(context, depth, renderWidth, renderHeight, outputDesc.Width, outputDesc.Height);
+		PostEffectManager* manager = PostEffectManager.Instance();
+		Dlss* dlss = manager != null ? manager->Dlss : null;
+		int applied = dlss != null ? dlss->Applied.Mode : -1;
+		bool dlaa = applied == NgxQualityDlaa &&
+			renderWidth == outputDesc.Width && renderHeight == outputDesc.Height;
+		var quality = NativeQuality(this.configuration.EffectiveNativeDlssMode);
+		bool fixedSize = dlss != null && renderWidth == dlss->Applied.MinWidth && renderWidth == dlss->Applied.MaxWidth &&
+			renderHeight == dlss->Applied.MinHeight && renderHeight == dlss->Applied.MaxHeight;
+		if (quality is { } expected && (expected.NgxMode != applied || (applied == NgxQualityDlaa ? !dlaa : !fixedSize)))
+			this.Status = "NVIDIA DLSS is running. Waiting for the selected render size.";
+		else
+			this.Status = dlaa ? "On, NVIDIA DLAA" : "On, NVIDIA DLSS (the game's own)";
 		this.frame = new FrameInputs
 		{
 			Depth = depth,
@@ -1098,6 +1265,9 @@ public unsafe class DlssPath: IDisposable
 	/// </summary>
 	public void Stop()
 	{
+		bool sizeChanged = this.SetNativeSizing(-1);
+		if (this.SelectNativeQuality(null) || sizeChanged)
+			RequestNativeReallocation();
 		if (this.state == State.Active)
 			this.BeginRelease("Off");
 	}
@@ -1123,6 +1293,7 @@ public unsafe class DlssPath: IDisposable
 		this.destroyParametersHook?.Dispose();
 		this.shutdownHook?.Dispose();
 		this.renderSizeHook?.Dispose();
+		this.nativeSettingsHook?.Dispose();
 		this.sharedTargets?.Dispose();
 
 		lock (this.upscalerLock)

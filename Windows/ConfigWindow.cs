@@ -26,6 +26,15 @@ public class ConfigWindow(UpscaleBuddyConfiguration configuration, DlssPath dlss
 		"Performance (50% resolution)", "Ultra Performance (33% resolution)", "Supersample 125% (experimental)",
 		"Supersample 150% (experimental)", "Supersample 175% (experimental)", "Supersample 200% (experimental)",
 	];
+	private static readonly UpscaleMode[] NativeModes =
+	[
+		UpscaleMode.Off, UpscaleMode.GameSettings, UpscaleMode.NativeAa, UpscaleMode.Quality, UpscaleMode.Balanced,
+		UpscaleMode.Performance, UpscaleMode.UltraPerformance,
+	];
+	private static readonly string[] NativeModeNames =
+	[
+		"Off (game only)", "Game settings", "Native AA (DLAA)", "Quality", "Balanced", "Performance", "Ultra Performance",
+	];
 
 	private static readonly Upscaler[] Upscalers = [Upscaler.BuiltInFsr3, Upscaler.AmdFsr, Upscaler.IntelXess];
 
@@ -54,18 +63,25 @@ public class ConfigWindow(UpscaleBuddyConfiguration configuration, DlssPath dlss
 			configuration.Save();
 		}
 
-		int mode = Array.IndexOf(Modes, configuration.Mode);
-		if (ImGui.Combo("Mode", ref mode, ModeNames, ModeNames.Length))
+		bool nvidia = configuration.Upscaler == Upscaler.NvidiaDlss;
+		UpscaleMode[] modes = nvidia ? NativeModes : Modes;
+		string[] modeNames = nvidia ? NativeModeNames : ModeNames;
+		int mode = Array.IndexOf(modes, nvidia ? configuration.EffectiveNativeDlssMode : configuration.Mode);
+		if (nvidia && mode < 0)
+			mode = 1;
+		if (ImGui.Combo("Mode", ref mode, modeNames, modeNames.Length))
 		{
-			configuration.Mode = Modes[mode];
+			if (nvidia)
+				configuration.NativeDlssMode = modes[mode];
+			else
+				configuration.Mode = modes[mode];
 			configuration.Save();
 		}
+		if (nvidia && ImGui.IsItemHovered())
+			ImGui.SetTooltip("DLSS quality presets use a fixed render size. Game settings keeps the game's dynamic scaling.");
 
-		// XeSS has no sharpening pass. The game's own DLSS keeps its own settings.
-		bool nvidia = configuration.Upscaler == Upscaler.NvidiaDlss;
 		if (nvidia)
 		{
-			ImGui.TextDisabled("The game's graphics settings choose the DLSS quality and DLAA. Mode only turns DLSS on or off.");
 			int preset = Array.IndexOf(Presets, configuration.DlssPreset);
 			if (ImGui.Combo("DLSS preset", ref preset, PresetNames, PresetNames.Length))
 			{
@@ -118,8 +134,8 @@ public class ConfigWindow(UpscaleBuddyConfiguration configuration, DlssPath dlss
 
 		ImGui.EndDisabled();
 
-		ImGui.TextDisabled(nvidia ? "Works only while the game's upscaling setting is NVIDIA DLSS." :
-			"Works only while the game's upscaling setting is AMD FSR.");
+		ImGui.TextDisabled(nvidia ? "Set 3D Resolution Scaling in the game to NVIDIA DLSS." :
+			"Set 3D Resolution Scaling in the game to AMD FSR.");
 		ImGui.TextDisabled(dlssPath.Status);
 		if (dlssPath.Running)
 		{

@@ -17,6 +17,10 @@ A Dalamud plugin for Final Fantasy XIV. It replaces the upscaler on the game's D
 
 Type `/upscalebuddy` in game to open the settings.
 
+For native DLSS, select NVIDIA DLSS in the game's graphics settings and in UpscaleBuddy. Choose Native AA (DLAA) for full resolution or a DLSS quality preset for a fixed render size. Choose Game settings to use the game's DLSS quality and dynamic scaling.
+
+For FSR or XeSS through UpscaleBuddy, select AMD FSR in the game's graphics settings.
+
 ## License
 
 MIT. See [LICENSE](LICENSE). FidelityFX and XeSS have their own licenses in `Shaders/`.

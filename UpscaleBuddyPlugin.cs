@@ -34,9 +34,9 @@ public class UpscaleBuddyPlugin: IDalamudPlugin
 		                     new UpscaleBuddyConfiguration();
 
 		this.effectMask = new EffectMask();
-		this.dlssPath = new DlssPath(this.configuration, this.effectMask);
-		this.frameGeneration = new FrameGenerationRunner(this.configuration, this.dlssPath);
 		this.reShade = new ReShadeEffects(this.configuration);
+		this.dlssPath = new DlssPath(this.configuration, this.effectMask, this.reShade.Depth);
+		this.frameGeneration = new FrameGenerationRunner(this.configuration, this.dlssPath);
 		this.uiLayer = new UiLayer(this.configuration, this.frameGeneration, this.reShade);
 		this.framePacer = new FramePacer(this.configuration, this.uiLayer, this.frameGeneration, this.reShade);
 		this.clipboardGuard = new ClipboardGuard(this.configuration);
@@ -80,6 +80,7 @@ public class UpscaleBuddyPlugin: IDalamudPlugin
 			this.dlssPath.Stop();
 			this.uiLayer.Stop();
 			this.effectMask.Stop();
+			this.reShade.Depth.Stop();
 		}).Wait();
 		Thread.Sleep(200);
 		Service.Framework.RunOnFrameworkThread(() =>

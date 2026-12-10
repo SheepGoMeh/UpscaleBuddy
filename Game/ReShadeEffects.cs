@@ -22,14 +22,15 @@ namespace UpscaleBuddy.Game;
 ///   Hooks on ReShade's GetModuleHandleExW and GetModuleFileNameW imports map our handle and callbacks to the plugin.
 ///   They also give ReShade the plugin's file, which supplies the add-on's name.
 /// - Uses API version 10 (ReShade 6.0). The vtable slots below are for that version.
-/// - Registers only the events that the standard ReShade build allows for add-ons: reshade_present and
-///   destroy_effect_runtime.
+/// - The standard ReShade build allows add-ons only destroy_effect_runtime and the reshade_* events after present.
 /// </summary>
 public unsafe class ReShadeEffects: IDisposable
 {
 	private const uint ApiVersion = 10;
 	private const uint EventDestroyEffectRuntime = 10;
 	private const uint EventReShadePresent = 75;
+	private const uint EventReShadeBeginEffects = 76;
+	private const uint EventReShadeReloadedEffects = 78;
 
 	// effect_runtime: api_object (3), device_object::get_device, then get_hwnd ... render_effects
 	private const int GetHwndSlot = 4;
@@ -44,6 +45,7 @@ public unsafe class ReShadeEffects: IDisposable
 	private delegate int GetModuleHandleExWDelegate(uint flags, char* name, nint* module);
 	private delegate uint GetModuleFileNameWDelegate(nint module, char* buffer, uint size);
 	private delegate void RuntimeDelegate(nint runtime);
+	private delegate void EffectsDelegate(nint runtime, nint commandList, nint rtv, nint rtvSrgb);
 
 	private readonly UpscaleBuddyConfiguration configuration;
 	private readonly nint handle;
@@ -54,8 +56,12 @@ public unsafe class ReShadeEffects: IDisposable
 	// The delegates stay alive here because ReShade calls them at Present
 	private readonly RuntimeDelegate presentCallback;
 	private readonly RuntimeDelegate destroyCallback;
+	private readonly EffectsDelegate beginEffectsCallback;
+	private readonly RuntimeDelegate reloadedCallback;
 	private readonly nint presentFunction;
 	private readonly nint destroyFunction;
+	private readonly nint beginEffectsFunction;
+	private readonly nint reloadedFunction;
 	private readonly string path;
 	private readonly bool registered;
 
@@ -72,10 +78,15 @@ public unsafe class ReShadeEffects: IDisposable
 	public ReShadeEffects(UpscaleBuddyConfiguration configuration)
 	{
 		this.configuration = configuration;
+		this.Depth = new ReShadeDepth(e => Service.PluginLog.Warning(e, "Stretching the depth for ReShade failed, ReShade keeps the game's depth"));
 		this.presentCallback = this.OnPresent;
 		this.destroyCallback = this.OnDestroy;
+		this.beginEffectsCallback = this.OnBeginEffects;
+		this.reloadedCallback = this.OnReloadedEffects;
 		this.presentFunction = Marshal.GetFunctionPointerForDelegate(this.presentCallback);
 		this.destroyFunction = Marshal.GetFunctionPointerForDelegate(this.destroyCallback);
+		this.beginEffectsFunction = Marshal.GetFunctionPointerForDelegate(this.beginEffectsCallback);
+		this.reloadedFunction = Marshal.GetFunctionPointerForDelegate(this.reloadedCallback);
 		this.path = Service.PluginInterface.AssemblyLocation.FullName;
 		this.handle = Marshal.GetHINSTANCE(typeof(ReShadeEffects).Assembly.ManifestModule);
 
@@ -112,6 +123,8 @@ public unsafe class ReShadeEffects: IDisposable
 			this.registered = true;
 			registerEvent(EventReShadePresent, this.presentFunction);
 			registerEvent(EventDestroyEffectRuntime, this.destroyFunction);
+			registerEvent(EventReShadeBeginEffects, this.beginEffectsFunction);
+			registerEvent(EventReShadeReloadedEffects, this.reloadedFunction);
 			this.Available = true;
 			Service.PluginLog.Information($"Registered with ReShade {module.FileVersionInfo.FileVersion} ({module.FileName})");
 		}
@@ -123,6 +136,9 @@ public unsafe class ReShadeEffects: IDisposable
 
 	/// <summary>True when ReShade is loaded and accepted the add-on</summary>
 	public bool Available { get; }
+
+	/// <summary>Binds a copy of the game depth's render sub-rect, at the output size, to ReShade's DEPTH</summary>
+	public ReShadeDepth Depth { get; }
 
 	/// <summary>
 	/// Serializes render_effects with Presents off the main thread. ReShade deadlocks when they overlap
@@ -251,6 +267,7 @@ public unsafe class ReShadeEffects: IDisposable
 				return;
 
 			this.runtime = current;
+			this.Depth.Enabled = true;
 		}
 
 		if (this.captureArmed)
@@ -263,14 +280,31 @@ public unsafe class ReShadeEffects: IDisposable
 
 	private void OnDestroy(nint current)
 	{
+		if (current != this.runtime)
+			return;
+
+		this.Depth.Enabled = false;
+		this.runtime = 0;
+	}
+
+	/// <summary>Runs after the handler of ReShade's generic depth add-on, which registers before all add-ons</summary>
+	private void OnBeginEffects(nint current, nint commandList, nint rtv, nint rtvSrgb)
+	{
 		if (current == this.runtime)
-			this.runtime = 0;
+			this.Depth.Apply(current);
+	}
+
+	private void OnReloadedEffects(nint current)
+	{
+		if (current == this.runtime)
+			this.Depth.ForgetVariables();
 	}
 
 	private int GetModuleHandleExWDetour(uint flags, char* name, nint* module)
 	{
 		nint address = (nint)name;
-		if ((flags & FromAddress) != 0 && (address == this.handle || address == this.presentFunction || address == this.destroyFunction))
+		if ((flags & FromAddress) != 0 && (address == this.handle || address == this.presentFunction || address == this.destroyFunction ||
+		                                    address == this.beginEffectsFunction || address == this.reloadedFunction))
 		{
 			*module = this.handle;
 			return 1;
@@ -305,14 +339,17 @@ public unsafe class ReShadeEffects: IDisposable
 	}
 
 	/// <summary>
-	/// Framework thread, after the render thread stops calling Render. Unregisters before it removes the hooks, because
-	/// ReShade finds the add-on through them
+	/// Framework thread, after the render thread stops calling Render and Depth.Stretch. Restores DEPTH before Depth releases
+	/// its texture. Unregisters before it removes the hooks, because ReShade finds the add-on through them
 	/// </summary>
 	public void Dispose()
 	{
+		this.Depth.Enabled = false;
+		this.Depth.Restore(this.runtime);
 		this.runtime = 0;
 		if (this.registered)
 			this.unregisterAddon(this.handle);
+		this.Depth.Dispose();
 		this.moduleFileNameHook?.Dispose();
 		this.moduleHandleHook?.Dispose();
 		Dx.Release(this.srgbView);

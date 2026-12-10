@@ -97,6 +97,7 @@ public unsafe class DlssPath: IDisposable
 
 	private readonly UpscaleBuddyConfiguration configuration;
 	private readonly EffectMask effectMask;
+	private readonly ReShadeDepth reShadeDepth;
 	private readonly NgxParameters parameters = new();
 	private readonly Hook<InitDelegate>? initHook;
 	private readonly Hook<CapabilitiesDelegate>? capabilitiesHook;
@@ -170,10 +171,11 @@ public unsafe class DlssPath: IDisposable
 	private int releaseFramesLeft;
 	private int rejections;
 
-	public DlssPath(UpscaleBuddyConfiguration configuration, EffectMask effectMask)
+	public DlssPath(UpscaleBuddyConfiguration configuration, EffectMask effectMask, ReShadeDepth reShadeDepth)
 	{
 		this.configuration = configuration;
 		this.effectMask = effectMask;
+		this.reShadeDepth = reShadeDepth;
 		this.parameters.SetNumber("SuperSampling.Available", 1);
 		this.parameters.SetNumber("SuperSampling.NeedsUpdatedDriver", 0);
 		this.parameters.SetNumber("SuperSampling.MinDriverVersionMajor", 0);
@@ -940,6 +942,7 @@ public unsafe class DlssPath: IDisposable
 				this.OutputHeight);
 			if (currentDownsampler == null)
 				CopyOutputToColor(context, gameOutput, dispatch.Color);
+			this.reShadeDepth.Stretch(context, dispatch.Depth, dispatch.RenderWidth, dispatch.RenderHeight, this.OutputWidth, this.OutputHeight);
 
 			if (dispatch.Measure)
 			{
@@ -1035,6 +1038,7 @@ public unsafe class DlssPath: IDisposable
 		this.RenderHeight = renderHeight;
 		this.OutputWidth = outputDesc.Width;
 		this.OutputHeight = outputDesc.Height;
+		this.reShadeDepth.Stretch(context, depth, renderWidth, renderHeight, outputDesc.Width, outputDesc.Height);
 		this.frame = new FrameInputs
 		{
 			Depth = depth,

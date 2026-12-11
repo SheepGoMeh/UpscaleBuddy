@@ -59,7 +59,7 @@ public unsafe class DlssPath: IDisposable
 	private const int CachedOutputSizeOffset = 0x150; // -1 makes the game query the render size again
 	private const int DeviceResizePendingOffset = 0x7A; // PostTick: release callbacks, swapchain resize, recreate callbacks
 	private const int StateFlagsOffset = 0x181; // bit 0 NGX initialized, bit 1 feature created
-	private const byte FlagNeedsCreate = 0x10; // At StateFlagsOffset: the game creates the feature again (IDA)
+	private const DlssFlags FlagNeedsCreate = (DlssFlags)0x10;
 	private const int FeatureSuperSampling = 1; // NVSDK_NGX_Feature_SuperSampling
 	private const int NgxQualityDlaa = 5;
 	private const int ParametersOffset = 0x158;
@@ -226,7 +226,7 @@ public unsafe class DlssPath: IDisposable
 		{
 			try
 			{
-				if (Dlss.MemberFunctionPointers.QueryRenderSettings != null)
+				if (Dlss.MemberFunctionPointers.UpdateSettings != null && Dlss.MemberFunctionPointers.QueryRenderSettings != null)
 					this.nativeSettingsHook = Service.GameInteropProvider.HookFromAddress<Dlss.Delegates.UpdateSettings>(
 						(nint)Dlss.MemberFunctionPointers.UpdateSettings, this.UpdateNativeSettings);
 			}
@@ -358,11 +358,13 @@ public unsafe class DlssPath: IDisposable
 		bool started = run && !this.nativeHooked;
 		if (run != this.nativeHooked)
 		{
+			// Use native NGX while either hook is enabled.
 			if (run)
 				this.nativeHooked = true;
 			Toggle(this.createHook, run);
 			Toggle(this.evaluateHook, run);
-			this.nativeHooked = run;
+			if (!run)
+				this.nativeHooked = false;
 			this.frameReady = false;
 			this.OutputWidth = 0;
 		}
@@ -918,7 +920,7 @@ public unsafe class DlssPath: IDisposable
 			return;
 
 		this.appliedPreset = this.configuration.DlssPreset;
-		*(byte*)((byte*)dlss + StateFlagsOffset) |= FlagNeedsCreate;
+		dlss->Flags |= FlagNeedsCreate;
 	}
 
 	/// <summary>

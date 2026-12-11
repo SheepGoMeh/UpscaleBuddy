@@ -14,6 +14,7 @@ public enum UpscaleMode
 	Supersample20,
 	Supersample125,
 	Supersample175,
+	GameSettings,
 }
 
 public enum Upscaler
@@ -53,6 +54,9 @@ public class UpscaleBuddyConfiguration: IPluginConfiguration
 	public int Version { get; set; }
 
 	public UpscaleMode Mode = UpscaleMode.Quality;
+	public UpscaleMode? NativeDlssMode;
+	internal UpscaleMode EffectiveNativeDlssMode => this.NativeDlssMode ?? (this.Mode is UpscaleMode.Off or UpscaleMode.NativeAa
+		? this.Mode : UpscaleMode.GameSettings);
 	public bool Sharpening = true;
 	public float Sharpness = 0.5f;
 	public bool ShowTimings;

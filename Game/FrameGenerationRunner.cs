@@ -75,17 +75,23 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 	/// <summary>Main thread. True when frame generation is on and not paused</summary>
 	public bool Enabled => configuration.FrameGeneration && !this.Paused;
 
+	internal FrameGenerationQueue Queue => ResolveQueue(configuration.FrameGenerationQueue, dlssPath.NvidiaAdapter);
+
+	internal static FrameGenerationQueue ResolveQueue(FrameGenerationQueue queue, bool nvidia) =>
+		queue == FrameGenerationQueue.Auto && nvidia ? FrameGenerationQueue.GameThread : queue;
+
 	/// <summary>Main thread. Marks this frame as not generated, so the next Generate resets the history</summary>
 	public void Skip() => Interlocked.Exchange(ref this.skipped, 1);
 
 	/// <summary>Call on the main thread, before the UI pass.</summary>
 	public void UpdateMode(bool presenterUsable, bool presenterProbing)
 	{
+		FrameGenerationQueue queue = this.Queue;
 		bool filterOn = UiLayer.ToneParameters().Strength > 0;
-		this.Deciding = !this.asyncFailed && Undecided(configuration.FrameGenerationQueue, presenterProbing, presenterUsable, this.measured);
+		this.Deciding = !this.asyncFailed && Undecided(queue, presenterProbing, presenterUsable, this.measured);
 		string? reason = this.Deciding ? null
 			: this.asyncFailed ? "async generation failed"
-			: AsyncBlocker(configuration.FrameGenerationQueue, presenterUsable, !this.calibrationFailed, !this.lutsMissing, filterOn);
+			: AsyncBlocker(queue, presenterUsable, !this.calibrationFailed, !this.lutsMissing, filterOn);
 		this.SynchronousReason = reason;
 		this.Async = !this.Deciding && reason == null;
 	}
@@ -96,7 +102,8 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 	/// generator. So it does not make a synchronous generator and bridge before it knows if async generation applies.
 	/// </summary>
 	public static bool Undecided(FrameGenerationQueue queue, bool presenterProbing, bool presenterUsable, bool measured) =>
-		queue != FrameGenerationQueue.Synchronous && (presenterProbing || (presenterUsable && !measured));
+		queue is not (FrameGenerationQueue.Synchronous or FrameGenerationQueue.GameThread) &&
+		(presenterProbing || (presenterUsable && !measured));
 
 	public static bool AsyncAllowed(FrameGenerationQueue queue, bool presenterUsable, bool calibrated, bool lutsReady, bool filterOn) =>
 		AsyncBlocker(queue, presenterUsable, calibrated, lutsReady, filterOn) == null;
@@ -104,6 +111,8 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 	/// <summary>Returns null when async generation can run.</summary>
 	public static string? AsyncBlocker(FrameGenerationQueue queue, bool presenterUsable, bool calibrated, bool lutsReady, bool filterOn)
 	{
+		if (queue == FrameGenerationQueue.GameThread)
+			return "both frames present on the game thread";
 		if (queue == FrameGenerationQueue.Synchronous)
 			return "set to synchronous";
 		if (!presenterUsable)

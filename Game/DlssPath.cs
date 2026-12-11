@@ -277,6 +277,8 @@ public unsafe class DlssPath: IDisposable
 	/// </summary>
 	public bool NativeDlssSupported { get; private set; }
 
+	internal bool NvidiaAdapter { get; private set; }
+
 	/// <summary>The upscaler that the shim uses. DLSS is not one of its backends.</summary>
 	private Upscaler ShimUpscaler => this.configuration.Upscaler == Upscaler.NvidiaDlss ? Upscaler.BuiltInFsr3 : this.configuration.Upscaler;
 
@@ -321,7 +323,8 @@ public unsafe class DlssPath: IDisposable
 
 		this.supportChecked = true;
 		bool gameObject = *(nint*)(postEffectManager + DlssObjectOffset) != 0;
-		this.NativeDlssSupported = gameObject && AdapterVendor((ID3D11DeviceContext*)device->D3D11DeviceContext) == NvidiaVendorId;
+		this.NvidiaAdapter = AdapterVendor((ID3D11DeviceContext*)device->D3D11DeviceContext) == NvidiaVendorId;
+		this.NativeDlssSupported = gameObject && this.NvidiaAdapter;
 	}
 
 	private static uint AdapterVendor(ID3D11DeviceContext* context)

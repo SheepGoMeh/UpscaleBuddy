@@ -178,14 +178,18 @@ public unsafe class FramePacer: IDisposable
 		bool game = swapChain == device->SwapChain;
 		if (!generate)
 			this.presenter.ResetFailure();
-		bool threaded = generate && game && !this.stopping && this.presenter.Usable(swapChain);
+
+		// A synchronous generator alone still lets Present1 overlap the next frame.
+		bool allowPresenter = generate && game && !this.stopping && this.frameGeneration.Queue != FrameGenerationQueue.GameThread;
+		bool threaded = allowPresenter && this.presenter.Usable(swapChain);
+		bool probe = allowPresenter && this.presenter.NeedsProbe(swapChain);
 		if (!threaded)
 			this.presenter.Release();
 
 		bool asyncFrame = game && this.frameGeneration.Async;
 		GenerationTicket? ticket = game ? this.frameGeneration.TakeTicket() : null;
 		if (game && generate)
-			this.frameGeneration.UpdateMode(threaded, this.presenter.NeedsProbe(swapChain));
+			this.frameGeneration.UpdateMode(threaded, probe);
 		if (!(threaded && asyncFrame) && ticket is { } unused)
 		{
 			unused.Owner.Release(unused);
@@ -278,7 +282,7 @@ public unsafe class FramePacer: IDisposable
 		if (generate)
 		{
 			device->FrameRateLimitPresetPresent = syncInterval;
-			(long first, long second) = this.PresentTwice(device, swapChain, period, syncInterval, effects);
+			(long first, long second) = this.PresentTwice(device, swapChain, period, syncInterval, effects, probe);
 			this.halves[this.halfIndex] = Math.Max(first, frameWork + second);
 			this.halfIndex = (this.halfIndex + 1) % this.halves.Length;
 		}
@@ -402,16 +406,15 @@ public unsafe class FramePacer: IDisposable
 	/// - The blt swapchain does not hold the second Present for the next vblank.
 	/// - The compositor only shows the newer one.
 	/// When effects is true, the frame already contains ReShade's effects. Neither Present runs ReShade's pass.
-	/// While the presenter's NeedsProbe is true, the second Present is the presenter's probe.
+	/// When probing, the second Present is the presenter's probe.
 	/// </summary>
 	/// <returns>How long each Present call took, ours and whatever else runs inside it</returns>
-	private (long First, long Second) PresentTwice(Device* device, SwapChain* swapChain, long period, uint syncInterval, bool effects)
+	private (long First, long Second) PresentTwice(Device* device, SwapChain* swapChain, long period, uint syncInterval, bool effects, bool probe)
 	{
 		ID3D11DeviceContext* context = (ID3D11DeviceContext*)device->D3D11DeviceContext;
 		ID3D11Texture2D* backBuffer = (ID3D11Texture2D*)swapChain->BackBuffer->D3D11Texture2D;
 		this.Hold(context, backBuffer);
 
-		bool probe = this.presenter.NeedsProbe(swapChain);
 		int draws = probe ? this.presenter.StartProbe() : 0;
 		long start = Stopwatch.GetTimestamp();
 		context->CopyResource((ID3D11Resource*)this.held, (ID3D11Resource*)backBuffer);

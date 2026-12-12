@@ -18,6 +18,7 @@ public sealed unsafe class DlssFrameGenerator: IFrameGenerator
 		public uint Width, Height, Reset, InfiniteFar;
 		public float JitterX, JitterY, ScaleX, ScaleY, FrameMs, NearPlane, FarPlane, Fov;
 		public Vector3 Position, Right, Up, Forward;
+		public uint Count, Index;
 	}
 
 	private readonly Bridge bridge;
@@ -41,14 +42,16 @@ public sealed unsafe class DlssFrameGenerator: IFrameGenerator
 			nint Export(string name) => NativeLibrary.GetExport(this.library, name);
 			var open = (delegate* unmanaged<nint*, ID3D12Device*, char*, char*, uint>)Export("Open");
 			var create = (delegate* unmanaged<nint, ID3D12GraphicsCommandList*, uint, uint, uint, uint, uint>)Export("Create");
+			var maximumGenerated = (delegate* unmanaged<nint, uint>)Export("MaximumGenerated");
 			this.close = (delegate* unmanaged<nint, void>)Export("Close");
-			this.evaluate = (delegate* unmanaged<nint, ID3D12GraphicsCommandList*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, ulong, Frame*, uint>)Export("Evaluate");
+			this.evaluate = (delegate* unmanaged<nint, ID3D12GraphicsCommandList*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, ID3D12Resource*, ulong, Frame*, uint>)Export("EvaluateFrame");
 
 			Directory.CreateDirectory(cache);
 			fixed (char* path = directory, data = cache)
 			fixed (nint* handle = &this.generator)
 				Check(open(handle, bridge.Device12, path, data), "NGX initialization");
 
+			this.MaximumMultiplier = 1 + (int)Math.Clamp(maximumGenerated(this.generator), 1u, 5u);
 			bridge.Execute(context, list => Check(create(this.generator, list, width, height, maxWidth, maxHeight), "DLSSG creation"), false);
 			bridge.WaitIdle();
 		}
@@ -59,21 +62,29 @@ public sealed unsafe class DlssFrameGenerator: IFrameGenerator
 		}
 	}
 
-	public string Name => "DLSS frame generation 2x (NVIDIA)";
+	public int MaximumMultiplier { get; }
+	public string Name => "DLSS frame generation (NVIDIA)";
 
-	public void Generate(ID3D11DeviceContext* context, in FrameInputs inputs, ID3D11Texture2D* output)
+	public void Generate(ID3D11DeviceContext* context, in FrameInputs inputs, ID3D11Texture2D* output) =>
+		this.GenerateBatch(context, inputs, [(nint)output]);
+
+	public void GenerateBatch(ID3D11DeviceContext* context, in FrameInputs inputs, ReadOnlySpan<nint> outputs)
 	{
+		if (outputs.Length < 1 || outputs.Length >= this.MaximumMultiplier)
+			throw new ArgumentOutOfRangeException(nameof(outputs));
+
 		// The camera can be missing on the title screen.
 		if (!(inputs.CameraNear > 0 && (inputs.InfiniteFar || inputs.CameraFar > inputs.CameraNear) &&
 			inputs.CameraFovY is > 0 and < MathF.PI && inputs.CameraRight.LengthSquared() > 0 &&
 			inputs.CameraUp.LengthSquared() > 0 && inputs.CameraForward.LengthSquared() > 0))
 		{
-			context->CopyResource((ID3D11Resource*)output, (ID3D11Resource*)inputs.Scene);
+			foreach (nint output in outputs)
+				context->CopyResource((ID3D11Resource*)output, (ID3D11Resource*)inputs.Scene);
 			this.skipped = true;
 			return;
 		}
 
-		this.textures.Generate(this, context, inputs, output);
+		this.textures.Generate(this, context, inputs, outputs);
 	}
 
 	public void Record(ID3D12GraphicsCommandList* list, in FrameInputs inputs, in GenerationResources resources, bool reset, ulong frameId)
@@ -91,10 +102,12 @@ public sealed unsafe class DlssFrameGenerator: IFrameGenerator
 			ScaleX = inputs.MotionVectorScaleX, ScaleY = inputs.MotionVectorScaleY, FrameMs = inputs.FrameTimeMs,
 			NearPlane = inputs.CameraNear, FarPlane = inputs.CameraFar, Fov = inputs.CameraFovY,
 			Position = inputs.CameraPosition, Right = inputs.CameraRight, Up = inputs.CameraUp, Forward = inputs.CameraForward,
+			Count = (uint)resources.Count, Index = (uint)resources.Index,
 		};
 		Check(this.evaluate(this.generator, list, resources.Scene.Resource, resources.Depth.Resource, resources.MotionVectors.Resource,
 			resources.Output.Resource, frameId, &frame), "DLSSG evaluation");
-		this.skipped = false;
+		if (resources.Index == resources.Count)
+			this.skipped = false;
 	}
 
 	private static void Check(uint result, string operation)

@@ -26,9 +26,17 @@ struct Frame
 	unsigned width, height, reset, infiniteFar;
 	float jitterX, jitterY, scaleX, scaleY, frameMs, nearPlane, farPlane, fov;
 	XMFLOAT3 position, right, up, forward;
+	unsigned count, index;
 };
 
-static_assert(sizeof(Frame) == 96);
+static_assert(sizeof(Frame) == 104);
+
+EXPORT unsigned MaximumGenerated(Generator* g)
+{
+	unsigned count = 1;
+	const auto result = g->params->Get(NVSDK_NGX_DLSSG_Parameter_MultiFrameCountMax, &count);
+	return NVSDK_NGX_FAILED(result) || !count ? 1 : count;
+}
 
 EXPORT void Close(Generator* g)
 {
@@ -153,7 +161,7 @@ static void Transition(ID3D12GraphicsCommandList* cmd, ID3D12Resource* resource,
 	cmd->ResourceBarrier(1, &b);
 }
 
-EXPORT unsigned Evaluate(Generator* g, ID3D12GraphicsCommandList* cmd, ID3D12Resource* scene, ID3D12Resource* depth,
+EXPORT unsigned EvaluateFrame(Generator* g, ID3D12GraphicsCommandList* cmd, ID3D12Resource* scene, ID3D12Resource* depth,
 	ID3D12Resource* vectors, ID3D12Resource* output, uint64_t frameId, const Frame& f)
 {
 	NVSDK_NGX_D3D12_DLSSG_Eval_Params textures{};
@@ -175,7 +183,9 @@ EXPORT unsigned Evaluate(Generator* g, ID3D12GraphicsCommandList* cmd, ID3D12Res
 	p.depthInverted = true;
 	p.motionVectorsInvalidValue = -FLT_MAX;
 	p.reset = f.reset != 0;
-	Camera(g, f, float(size.Width) / size.Height);
+	p.multiFrameCount = f.count;
+	p.multiFrameIndex = f.index;
+	if (f.index == 1) Camera(g, f, float(size.Width) / size.Height);
 	g->params->Set(NVSDK_NGX_DLSSG_Parameter_BackbufferFrameID, frameId);
 	g->params->Set(NVSDK_NGX_Parameter_FrameTimeDeltaInMsec, f.frameMs);
 

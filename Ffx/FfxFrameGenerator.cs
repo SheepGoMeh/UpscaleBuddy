@@ -156,7 +156,7 @@ public unsafe class FfxFrameGenerator: IFrameGenerator
 	public string Name { get; } = "FSR frame generation (AMD)";
 
 	public void Generate(ID3D11DeviceContext* d3d11, in FrameInputs inputs, ID3D11Texture2D* result) =>
-		this.textures.Generate(this, d3d11, inputs, result);
+		this.textures.Generate(this, d3d11, inputs, [(nint)result]);
 
 	public void Record(ID3D12GraphicsCommandList* list, in FrameInputs frame, in GenerationResources resources, bool reset, ulong frameId)
 	{

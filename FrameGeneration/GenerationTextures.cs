@@ -11,15 +11,23 @@ namespace UpscaleBuddy.FrameGeneration;
 // Shared by the synchronous generators.
 internal sealed unsafe class GenerationTextures(Bridge bridge, uint width, uint height): IDisposable
 {
-	private Twin? scene, output, depth, motionVectors;
+	private Twin? scene, depth, motionVectors;
+	private readonly Twin?[] outputs = new Twin?[5];
 	private ulong frameId;
 
-	public void Generate(IFrameGenerator generator, ID3D11DeviceContext* d3d11, in FrameInputs inputs, ID3D11Texture2D* result)
+	public void Generate(IFrameGenerator generator, ID3D11DeviceContext* d3d11, in FrameInputs inputs, ReadOnlySpan<nint> results)
 	{
 		D3D11_TEXTURE2D_DESC depthDesc = Dx.GetDesc(inputs.Depth);
 		D3D11_TEXTURE2D_DESC motionDesc = Dx.GetDesc(inputs.MotionVectors);
 		Twin sceneTwin = this.scene ??= bridge.CreateTwin(DXGI_FORMAT_B8G8R8A8_UNORM, width, height);
-		Twin outputTwin = this.output ??= bridge.CreateTwin(DXGI_FORMAT_B8G8R8A8_UNORM, width, height);
+		int count = results.Length;
+		if (count < this.outputs.Length && this.outputs[count] != null)
+		{
+			bridge.WaitIdle();
+			this.ReleaseOutputs(count);
+		}
+		for (int i = 0; i < count; ++i)
+			this.outputs[i] ??= bridge.CreateTwin(DXGI_FORMAT_B8G8R8A8_UNORM, width, height);
 		Twin depthTwin = this.depth ??= bridge.CreateTwin(DXGI_FORMAT_R32_FLOAT, depthDesc.Width, depthDesc.Height);
 		Twin? directMotion = bridge.Direct(inputs.MotionVectors);
 		if (directMotion == null && this.motionVectors is { } old &&
@@ -41,18 +49,37 @@ internal sealed unsafe class GenerationTextures(Bridge bridge, uint width, uint 
 		FrameInputs frame = inputs;
 		bool reset = inputs.Reset || this.frameId == 0;
 		ulong id = ++this.frameId;
-		GenerationResources resources = new(sceneTwin.Input, depthTwin.Input, motionTwin.Input, outputTwin.Input);
-		bridge.Execute(d3d11, list => generator.Record(list, frame, resources, reset, id), false);
+		bridge.Execute(d3d11, list =>
+		{
+			for (int i = 0; i < count; ++i)
+			{
+				GenerationResources resources = new(sceneTwin.Input, depthTwin.Input, motionTwin.Input, this.outputs[i]!.Input, count, i + 1);
+				generator.Record(list, frame, resources, reset, id);
+			}
+		}, false);
 
-		Bridge.Copy(d3d11, result, outputTwin.Texture11, outputTwin.Input);
+		for (int i = 0; i < count; ++i)
+		{
+			Twin output = this.outputs[i]!;
+			Bridge.Copy(d3d11, (ID3D11Texture2D*)results[i], output.Texture11, output.Input);
+		}
+	}
+
+	private void ReleaseOutputs(int from)
+	{
+		for (int i = from; i < this.outputs.Length; ++i)
+		{
+			Bridge.Release(this.outputs[i]);
+			this.outputs[i] = null;
+		}
 	}
 
 	public void Dispose()
 	{
 		Bridge.Release(this.scene);
-		Bridge.Release(this.output);
+		this.ReleaseOutputs(0);
 		Bridge.Release(this.depth);
 		Bridge.Release(this.motionVectors);
-		this.scene = this.output = this.depth = this.motionVectors = null;
+		this.scene = this.depth = this.motionVectors = null;
 	}
 }

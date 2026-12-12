@@ -81,68 +81,17 @@ public class ConfigWindow(UpscaleBuddyConfiguration configuration, DlssPath dlss
 		if (nvidia && ImGui.IsItemHovered())
 			ImGui.SetTooltip("DLSS quality presets use a fixed render size. Game settings keeps the game's dynamic scaling.");
 
-		if (nvidia)
-		{
-			int preset = Array.IndexOf(Presets, configuration.DlssPreset);
-			if (ImGui.Combo("DLSS preset", ref preset, PresetNames, PresetNames.Length))
-			{
-				configuration.DlssPreset = Presets[preset];
-				configuration.Save();
-			}
-
-			if (ImGui.IsItemHovered())
-			{
-				ImGui.SetTooltip(
-					"The DLSS model for every quality mode and DLAA.\n" +
-					"Default: NVIDIA's choice for each mode. K: best image quality, the highest cost.\n" +
-					"J: like K, with less ghosting and more flicker. L and M: NVIDIA's choice for Ultra Performance and Performance.\n" +
-					"An NVIDIA app override for the game takes priority.");
-			}
-		}
-		ImGui.BeginDisabled(configuration.Upscaler == Upscaler.IntelXess || nvidia);
-		if (ImGui.Checkbox("Sharpening (FSR only)", ref configuration.Sharpening))
-			configuration.Save();
-
-		ImGui.BeginDisabled(!configuration.Sharpening);
-		if (ImGui.SliderFloat("Sharpness", ref configuration.Sharpness, 0.0f, 1.0f))
-			configuration.Save();
-		ImGui.EndDisabled();
+		bool enabled = (nvidia ? configuration.EffectiveNativeDlssMode : configuration.Mode) != UpscaleMode.Off;
+		if (enabled)
+			this.DrawUpscalerOptions(nvidia);
 		ImGui.EndDisabled();
 
-		ImGui.BeginDisabled(!effectMask.Available);
-		if (ImGui.SliderFloat("Rain and effects clarity", ref configuration.EffectResponsiveness, 0.0f, 10.0f, "%.1f"))
-			configuration.Save();
-		ImGui.EndDisabled();
-		if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
-		{
-			ImGui.SetTooltip(
-				"Keeps rain and spell effects clear. Without it, the upscaler can smear them across frames.\n" +
-				"Higher values keep more of them. 0 turns this off.\n" +
-				"FSR 3.1, XeSS and DLSS use this setting. FSR 4 ignores it.");
-		}
-
-		if (ImGui.Checkbox("Show timings", ref configuration.ShowTimings))
-			configuration.Save();
-
-#if DEBUG
-		// An A/B test. It checks whether shared targets cost the game's passes more than the copies.
-		// See UpscaleBuddyConfiguration.ZeroCopy.
-		ImGui.BeginDisabled(configuration.Upscaler == Upscaler.BuiltInFsr3);
-		if (ImGui.Checkbox("Zero copy (shared render targets)", ref configuration.ZeroCopy))
-			configuration.Save();
-		ImGui.EndDisabled();
-#endif
-
-		ImGui.EndDisabled();
-
-		ImGui.TextDisabled(nvidia ? "Set 3D Resolution Scaling in the game to NVIDIA DLSS." :
-			"Set 3D Resolution Scaling in the game to AMD FSR.");
 		ImGui.TextDisabled(dlssPath.Status);
 		if (dlssPath.Running)
 		{
 			ImGui.TextDisabled(
 				$"The game renders at {dlssPath.RenderWidth}x{dlssPath.RenderHeight}. You see {dlssPath.OutputWidth}x{dlssPath.OutputHeight}.");
-			if (configuration.ShowTimings)
+			if (enabled && !nvidia && configuration.ShowTimings)
 				ImGui.TextDisabled($"Upscaler per frame: CPU {dlssPath.CpuMs:F3} ms, {dlssPath.GpuTimings}");
 		}
 
@@ -181,6 +130,7 @@ public class ConfigWindow(UpscaleBuddyConfiguration configuration, DlssPath dlss
 			ImGui.SetTooltip("Replaces the game's 60 and 30 fps limits. Your input reaches the screen sooner at the same frame rate.");
 		ImGui.EndDisabled();
 
+		ImGui.Separator();
 		ImGui.BeginDisabled(!framePacer.Available || !uiLayer.Available);
 		if (dlssPath.NvidiaAdapter || configuration.FrameGenerator == FrameGenerator.Dlss)
 		{
@@ -294,6 +244,57 @@ public class ConfigWindow(UpscaleBuddyConfiguration configuration, DlssPath dlss
 			ImGui.TextDisabled($"Synchronous: {reason}");
 		if (configuration.ShowTimings && frameGeneration.Async)
 			ImGui.TextDisabled($"Generation and finish on the D3D12 compute queue: {frameGeneration.AsyncQueueMs:F3} ms");
+	}
+
+	private void DrawUpscalerOptions(bool nvidia)
+	{
+		if (nvidia)
+		{
+			int preset = Array.IndexOf(Presets, configuration.DlssPreset);
+			if (ImGui.Combo("DLSS preset", ref preset, PresetNames, PresetNames.Length))
+			{
+				configuration.DlssPreset = Presets[preset];
+				configuration.Save();
+			}
+
+			if (ImGui.IsItemHovered())
+			{
+				ImGui.SetTooltip(
+					"The DLSS model for every quality mode and DLAA.\n" +
+					"Default: NVIDIA's choice for each mode. K: best image quality, the highest cost.\n" +
+					"J: like K, with less ghosting and more flicker. L and M: NVIDIA's choice for Ultra Performance and Performance.\n" +
+					"An NVIDIA app override for the game takes priority.");
+			}
+		}
+		else if (configuration.Upscaler is Upscaler.BuiltInFsr3 or Upscaler.AmdFsr)
+		{
+			if (ImGui.Checkbox("Sharpening", ref configuration.Sharpening))
+				configuration.Save();
+			if (configuration.Sharpening && ImGui.SliderFloat("Sharpness", ref configuration.Sharpness, 0.0f, 1.0f))
+				configuration.Save();
+		}
+
+		ImGui.BeginDisabled(!effectMask.Available);
+		if (ImGui.SliderFloat("Rain and effects clarity", ref configuration.EffectResponsiveness, 0.0f, 10.0f, "%.1f"))
+			configuration.Save();
+		ImGui.EndDisabled();
+		if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+		{
+			ImGui.SetTooltip(
+				"Keeps rain and spell effects clear. Without it, the upscaler can smear them across frames.\n" +
+				"Higher values keep more of them. 0 turns this off.\n" +
+				"FSR 3.1, XeSS and DLSS use this setting. FSR 4 ignores it.");
+		}
+
+		bool hasTimings = !nvidia || (configuration.FrameGeneration && frameGeneration.Async);
+		if (hasTimings && ImGui.Checkbox("Show timings", ref configuration.ShowTimings))
+			configuration.Save();
+
+#if DEBUG
+		if ((configuration.Upscaler is Upscaler.AmdFsr or Upscaler.IntelXess) &&
+			ImGui.Checkbox("Zero copy (shared render targets)", ref configuration.ZeroCopy))
+			configuration.Save();
+#endif
 	}
 
 	private void DrawDynamicGeneration(int target)

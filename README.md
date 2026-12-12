@@ -10,7 +10,7 @@ A Dalamud plugin for Final Fantasy XIV. It replaces the upscaler on the game's D
 - **FSR 4**, through AMD's FSR DLL on D3D12. It needs a GPU and driver that support it.
 - **XeSS**, through Intel's XeSS DLL on D3D12.
 - Quality presets and Native AA.
-- **Frame generation** with AMD FSR or NVIDIA DLSS 2x (experimental). The game UI and nameplates stay out of the generated frames.
+- **Frame generation** with AMD FSR or NVIDIA DLSS (experimental). The game UI and nameplates stay out of the generated frames.
 - A low-latency frame limiter. It replaces the game's 60/30 fps limit.
 
 ## Usage
@@ -21,7 +21,9 @@ For native DLSS, select NVIDIA DLSS in the game's graphics settings and in Upsca
 
 For FSR or XeSS through UpscaleBuddy, select AMD FSR in the game's graphics settings.
 
-On NVIDIA, turn off frame generation to switch **Frame generator**. FSR is the default. DLSS 2x uses the game thread for both presents. If NGX can't start, the plugin switches to FSR and shows the reason. Turn frame generation off and back on to retry.
+On NVIDIA, turn off frame generation to switch **Frame generator**. FSR is the default. DLSS starts at 2x and presents on the game thread. If NGX can't start, the plugin switches to FSR and shows the reason. Turn frame generation off and back on to retry.
+
+On supported GPUs, enable **Dynamic multi-frame generation** to increase the multiplier after two seconds under load. It drops back after five seconds of lighter work. The multiplier is limited by the GPU, **Maximum multiplier** and **Minimum rendered FPS**. With a target of 120 fps and the default minimum of 30, the limit is 4x. The minimum prevents choosing a higher multiplier that would cap game updates below 30 fps. A busy scene can still run slower.
 
 ## Building with DLSS frame generation
 

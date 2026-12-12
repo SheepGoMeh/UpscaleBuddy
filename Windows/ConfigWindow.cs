@@ -4,6 +4,7 @@ using Dalamud.Bindings.ImGui;
 using Dalamud.Interface.Colors;
 using Dalamud.Interface.Windowing;
 
+using UpscaleBuddy.FrameGeneration;
 using UpscaleBuddy.Game;
 
 namespace UpscaleBuddy.Windows;
@@ -185,7 +186,7 @@ public class ConfigWindow(UpscaleBuddyConfiguration configuration, DlssPath dlss
 		{
 			ImGui.BeginDisabled(configuration.FrameGeneration);
 			int generator = (int)configuration.FrameGenerator;
-			if (ImGui.Combo("Frame generator", ref generator, "AMD FSR\0NVIDIA DLSS 2x (experimental)\0"))
+			if (ImGui.Combo("Frame generator", ref generator, "AMD FSR\0NVIDIA DLSS (experimental)\0"))
 			{
 				configuration.FrameGenerator = (FrameGenerator)generator;
 				configuration.Save();
@@ -220,8 +221,7 @@ public class ConfigWindow(UpscaleBuddyConfiguration configuration, DlssPath dlss
 		if (ImGui.IsItemHovered())
 		{
 			ImGui.SetTooltip(
-				"Adds a generated frame between each pair of real frames.\n" +
-				"The game renders at half the target frame rate, and you see the full target.\n" +
+				"Adds frames between pairs of real frames. The default is 2x.\n" +
 				"The game's Frame Rate Threshold setting has no effect while this is on.\n" +
 				"Needs the upscaler above to be on. Also limits the frame rate like the low latency frame limiter.");
 		}
@@ -244,10 +244,13 @@ public class ConfigWindow(UpscaleBuddyConfiguration configuration, DlssPath dlss
 			if (ImGui.IsItemHovered())
 			{
 				ImGui.SetTooltip(
-					"Frames shown per second. The game must render half this number, with time to spare.\n" +
+					"Target display rate including generated frames.\n" +
 					"A target that does not divide evenly into the refresh rate needs a variable refresh rate display\n" +
 					"(G-Sync or FreeSync).");
 			}
+
+			if (dlssPath.NvidiaAdapter && configuration.FrameGenerator == FrameGenerator.Dlss)
+				this.DrawDynamicGeneration(target);
 		}
 
 		if (ImGui.Checkbox("Vsync", ref configuration.FrameGenerationVsync))
@@ -257,13 +260,18 @@ public class ConfigWindow(UpscaleBuddyConfiguration configuration, DlssPath dlss
 
 		// Each real frame waits half a rendered frame behind the generated one, plus about 1 ms of generation
 		int rendered = framePacer.GenerationRate;
-		if (rendered > 0)
+		if (frameGeneration.Dynamic)
+		{
+			if (framePacer.RenderedFps > 0 && !frameGeneration.Paused)
+				ImGui.TextDisabled($"Game rendering at {framePacer.RenderedFps:F0} fps");
+		}
+		else if (rendered > 0)
 		{
 			ImGui.TextDisabled(
 				$"The game renders {rendered} fps and you see {rendered * 2} fps. Input delay increases by about {(500 / rendered) + 1} ms.");
 		}
 
-		if (!framePacer.KeepingUp)
+		if (!framePacer.KeepingUp && !frameGeneration.Dynamic)
 		{
 			int sustained = framePacer.SustainedTarget;
 			ImGui.TextColored(ImGuiColors.DalamudOrange, sustained >= 60
@@ -286,5 +294,44 @@ public class ConfigWindow(UpscaleBuddyConfiguration configuration, DlssPath dlss
 			ImGui.TextDisabled($"Synchronous: {reason}");
 		if (configuration.ShowTimings && frameGeneration.Async)
 			ImGui.TextDisabled($"Generation and finish on the D3D12 compute queue: {frameGeneration.AsyncQueueMs:F3} ms");
+	}
+
+	private void DrawDynamicGeneration(int target)
+	{
+		int supported = frameGeneration.SupportedMultiplier;
+		ImGui.BeginDisabled(supported == 2);
+		if (ImGui.Checkbox("Dynamic multi-frame generation", ref configuration.DynamicDlss))
+			configuration.Save();
+		ImGui.EndDisabled();
+		if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+			ImGui.SetTooltip("Starts at 2x. Increases after 2 seconds under load and decreases after 5 seconds of recovery.");
+		if (supported == 2)
+		{
+			ImGui.TextDisabled("Only 2x is available this session.");
+			return;
+		}
+
+		if (!configuration.DynamicDlss || supported < 3)
+			return;
+
+		int maximum = Math.Clamp(configuration.MaxMultiplier, 2, supported);
+		if (ImGui.SliderInt("Maximum multiplier", ref maximum, 2, supported, "%dx"))
+		{
+			configuration.MaxMultiplier = maximum;
+			configuration.Save();
+		}
+
+		int highest = Math.Min(120, target / 2);
+		int minimum = Math.Clamp(configuration.MinRenderedFps, 20, highest);
+		if (ImGui.SliderInt("Minimum rendered FPS", ref minimum, 20, highest, "%d fps"))
+		{
+			configuration.MinRenderedFps = minimum;
+			configuration.Save();
+		}
+		if (ImGui.IsItemHovered())
+			ImGui.SetTooltip("Limits the multiplier to keep input responsive. Actual game FPS can still drop below this.");
+
+		int limit = DynamicMultiplier.Limit(target, minimum, maximum, supported);
+		ImGui.TextDisabled($"Up to {limit}x at {target} fps with this minimum.");
 	}
 }

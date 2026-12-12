@@ -29,6 +29,8 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 	private uint width, height, maxRenderWidth, maxRenderHeight;
 	private bool failed;
 	private string? dlssFailure;
+	private string? multiFrameFailure;
+	private volatile int supportedMultiplier;
 	private int skipped;
 
 	// Only the render thread uses these fields. Each device has one bridge, one calibration and one LUT set.
@@ -80,6 +82,11 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 
 	private bool UseDlss => configuration.FrameGenerator == FrameGenerator.Dlss && dlssPath.NvidiaAdapter;
 
+	public int SupportedMultiplier => this.supportedMultiplier;
+	public int Multiplier { get; internal set; } = 2;
+	internal bool Dynamic => this.UseDlss && configuration.DynamicDlss && this.supportedMultiplier > 2;
+	internal int Outputs => this.Dynamic ? Math.Max(1, Math.Min(this.Multiplier, this.supportedMultiplier) - 1) : 1;
+
 	internal FrameGenerationQueue Queue => this.UseDlss ? FrameGenerationQueue.GameThread
 		: ResolveQueue(configuration.FrameGenerationQueue, dlssPath.NvidiaAdapter);
 
@@ -97,6 +104,9 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 		this.failed = false;
 		this.asyncFailed = false;
 		this.dlssFailure = null;
+		this.multiFrameFailure = null;
+		this.supportedMultiplier = 0;
+		this.Multiplier = 2;
 		if (this.generator != null)
 			this.Release("Off");
 	}
@@ -143,13 +153,12 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 	}
 
 	/// <summary>
-	/// Generates the frame between the previous scene and this one into output. Returns false when there is nothing to
-	/// generate from, or while Deciding is true.
+	/// Writes the intermediates in display order. A fallback can return fewer than requested.
 	/// </summary>
-	public bool Generate(ID3D11DeviceContext* context, KernelTexture* scene, KernelTexture* output)
+	public int GenerateBatch(ID3D11DeviceContext* context, KernelTexture* scene, ReadOnlySpan<nint> outputs)
 	{
-		if (!this.TakeInputs(scene, out FrameInputs inputs))
-			return false;
+		if (outputs.IsEmpty || !this.TakeInputs(scene, out FrameInputs inputs))
+			return 0;
 
 		this.ReleaseAsyncGenerator();
 		try
@@ -158,35 +167,59 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 			{
 				this.Measure(context);
 				this.Status = "Starting";
-				return false;
+				return 0;
 			}
 
-			bool dlss = this.UseDlss && this.dlssFailure == null;
-			ID3D11Texture2D* result = (ID3D11Texture2D*)output->D3D11Texture2D;
-			try
+			if (this.UseDlss && this.dlssFailure == null)
 			{
-				this.Fit(context, scene->ActualWidth, scene->ActualHeight, inputs, dlss);
-				this.generator!.Generate(context, inputs, result);
+				try
+				{
+					return this.GenerateDlss(context, scene, inputs, outputs);
+				}
+				catch (Exception e) when (this.bridge is { DeviceLost: false })
+				{
+					this.dlssFailure = e.Message;
+					Service.PluginLog.Warning(e, "DLSS frame generation failed, switching to FSR");
+					this.Release(null);
+				}
 			}
-			catch (Exception e) when (dlss && this.bridge is { DeviceLost: false })
-			{
-				this.dlssFailure = e.Message;
-				Service.PluginLog.Warning(e, "DLSS frame generation failed, switching to FSR");
-				this.Release(null);
-				this.Fit(context, scene->ActualWidth, scene->ActualHeight, inputs, false);
-				this.generator!.Generate(context, inputs, result);
-			}
+
+			this.Fit(context, scene->ActualWidth, scene->ActualHeight, inputs, false);
+			this.generator!.Generate(context, inputs, (ID3D11Texture2D*)outputs[0]);
 
 			this.Status = this.dlssFailure == null
 				? $"On, {this.generator.Name}"
 				: $"On, {this.generator.Name}. DLSS unavailable: {this.dlssFailure}";
-			return true;
+			return 1;
 		}
 		catch (Exception e)
 		{
 			this.Fail(e);
-			return false;
+			return 0;
 		}
+	}
+
+	private int GenerateDlss(ID3D11DeviceContext* context, KernelTexture* scene, in FrameInputs inputs, ReadOnlySpan<nint> outputs)
+	{
+		this.Fit(context, scene->ActualWidth, scene->ActualHeight, inputs, true);
+		int count = Math.Min(outputs.Length, this.Outputs);
+		try
+		{
+			((DlssFrameGenerator)this.generator!).GenerateBatch(context, inputs, outputs[..count]);
+		}
+		catch (Exception e) when (count > 1 && this.bridge is { DeviceLost: false })
+		{
+			this.multiFrameFailure = e.Message;
+			Service.PluginLog.Warning(e, "Multi-frame generation failed, retrying at 2x");
+			this.Release(null);
+			this.Fit(context, scene->ActualWidth, scene->ActualHeight, inputs, true);
+			this.generator!.Generate(context, inputs, (ID3D11Texture2D*)outputs[0]);
+			count = 1;
+		}
+
+		this.Status = this.multiFrameFailure == null ? $"On, {this.generator!.Name}, {count + 1}x"
+			: $"On, DLSS 2x. Multi-frame generation unavailable: {this.multiFrameFailure}";
+		return count;
 	}
 
 	/// <summary>Returns null when nothing was queued. TakeTicket returns the ticket.</summary>
@@ -304,6 +337,9 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 				? new DlssFrameGenerator(this.bridge, context, sceneWidth, sceneHeight, depth.Width, depth.Height,
 					Service.PluginInterface.AssemblyLocation.DirectoryName!, Path.Combine(Service.PluginInterface.ConfigDirectory.FullName, "NGX"))
 				: new FfxFrameGenerator(this.bridge, sceneWidth, sceneHeight, depth.Width, depth.Height, inputs.InfiniteFar);
+			this.supportedMultiplier = this.generator is DlssFrameGenerator nvidia
+				? this.multiFrameFailure == null ? nvidia.MaximumMultiplier : 2
+				: 0;
 			this.width = sceneWidth;
 			this.height = sceneHeight;
 			this.maxRenderWidth = depth.Width;
@@ -384,6 +420,7 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 
 	private void Release(string? status)
 	{
+		this.supportedMultiplier = 0;
 		this.generator?.Dispose();
 		this.generator = null;
 		this.bridge?.Dispose();

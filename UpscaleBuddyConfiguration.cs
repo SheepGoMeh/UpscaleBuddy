@@ -29,7 +29,7 @@ public enum Upscaler
 
 public enum FrameGenerationQueue
 {
-	// Uses the D3D12 compute queue when AsyncBlocker returns null.
+	// Use the game thread on NVIDIA.
 	Auto,
 
 	// The game's queue waits for each generation.
@@ -37,6 +37,9 @@ public enum FrameGenerationQueue
 
 	// Uses the D3D12 compute queue when AsyncBlocker returns null.
 	Compute,
+
+	// Synchronous generation, both presents on the game thread.
+	GameThread,
 }
 
 // NVSDK_NGX_DLSS_Hint_Render_Preset values. Default is NVIDIA's choice for each quality mode.

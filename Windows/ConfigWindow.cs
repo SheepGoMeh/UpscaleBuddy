@@ -181,6 +181,25 @@ public class ConfigWindow(UpscaleBuddyConfiguration configuration, DlssPath dlss
 		ImGui.EndDisabled();
 
 		ImGui.BeginDisabled(!framePacer.Available || !uiLayer.Available);
+#if DEBUG
+		ImGui.BeginDisabled(configuration.FrameGeneration);
+		int queue = (int)configuration.FrameGenerationQueue;
+		if (ImGui.Combo("Frame generation mode", ref queue, "Auto\0Synchronous (threaded)\0Compute (threaded)\0Game thread\0"))
+		{
+			configuration.FrameGenerationQueue = (FrameGenerationQueue)queue;
+			configuration.Save();
+		}
+
+		if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+		{
+			ImGui.SetTooltip(
+				"Auto presents both frames on the game thread on NVIDIA. This can lower the maximum frame rate.\n" +
+				"Threaded modes use a separate presenter when available and may crash on NVIDIA.\n" +
+				"Turn off frame generation to change modes.");
+		}
+
+		ImGui.EndDisabled();
+#endif
 		if (ImGui.Checkbox("Frame generation", ref configuration.FrameGeneration))
 			configuration.Save();
 		if (ImGui.IsItemHovered())
@@ -220,18 +239,6 @@ public class ConfigWindow(UpscaleBuddyConfiguration configuration, DlssPath dlss
 			configuration.Save();
 		if (ImGui.IsItemHovered())
 			ImGui.SetTooltip("On: no tearing. Off: frames can appear a little sooner, but you can see tearing.");
-
-#if DEBUG
-		int queue = (int)configuration.FrameGenerationQueue;
-		if (ImGui.Combo("Frame generation queue", ref queue, "Auto\0Synchronous\0Compute\0"))
-		{
-			configuration.FrameGenerationQueue = (FrameGenerationQueue)queue;
-			configuration.Save();
-		}
-
-		if (ImGui.IsItemHovered())
-			ImGui.SetTooltip("Compute: the game doesn't wait for frame generation.\nSynchronous: the game waits for each generated frame.");
-#endif
 
 		// Each real frame waits half a rendered frame behind the generated one, plus about 1 ms of generation
 		int rendered = framePacer.GenerationRate;

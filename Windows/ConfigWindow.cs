@@ -181,9 +181,24 @@ public class ConfigWindow(UpscaleBuddyConfiguration configuration, DlssPath dlss
 		ImGui.EndDisabled();
 
 		ImGui.BeginDisabled(!framePacer.Available || !uiLayer.Available);
+		if (dlssPath.NvidiaAdapter || configuration.FrameGenerator == FrameGenerator.Dlss)
+		{
+			ImGui.BeginDisabled(configuration.FrameGeneration);
+			int generator = (int)configuration.FrameGenerator;
+			if (ImGui.Combo("Frame generator", ref generator, "AMD FSR\0NVIDIA DLSS 2x (experimental)\0"))
+			{
+				configuration.FrameGenerator = (FrameGenerator)generator;
+				configuration.Save();
+			}
+
+			if (ImGui.IsItemHovered(ImGuiHoveredFlags.AllowWhenDisabled))
+				ImGui.SetTooltip("Turn off frame generation to switch.\nDLSS presents on the game thread and falls back to FSR if unavailable.");
+			ImGui.EndDisabled();
+		}
 #if DEBUG
-		ImGui.BeginDisabled(configuration.FrameGeneration);
-		int queue = (int)configuration.FrameGenerationQueue;
+		bool forceGameThread = dlssPath.NvidiaAdapter && configuration.FrameGenerator == FrameGenerator.Dlss;
+		ImGui.BeginDisabled(configuration.FrameGeneration || forceGameThread);
+		int queue = (int)(forceGameThread ? FrameGenerationQueue.GameThread : configuration.FrameGenerationQueue);
 		if (ImGui.Combo("Frame generation mode", ref queue, "Auto\0Synchronous (threaded)\0Compute (threaded)\0Game thread\0"))
 		{
 			configuration.FrameGenerationQueue = (FrameGenerationQueue)queue;
@@ -264,7 +279,7 @@ public class ConfigWindow(UpscaleBuddyConfiguration configuration, DlssPath dlss
 				"Then restart the game.");
 		}
 
-		ImGui.TextDisabled(frameGeneration.Paused
+		ImGui.TextWrapped(frameGeneration.Paused
 			? "Paused while you are AFK or the game window is in the background."
 			: frameGeneration.Status);
 		if (!frameGeneration.Paused && frameGeneration.SynchronousReason is { } reason)

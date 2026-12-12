@@ -10,7 +10,7 @@ A Dalamud plugin for Final Fantasy XIV. It replaces the upscaler on the game's D
 - **FSR 4**, through AMD's FSR DLL on D3D12. It needs a GPU and driver that support it.
 - **XeSS**, through Intel's XeSS DLL on D3D12.
 - Quality presets and Native AA.
-- **Frame generation** with AMD FSR frame generation. The game UI and nameplates do not go into the generated frames.
+- **Frame generation** with AMD FSR or NVIDIA DLSS 2x (experimental). The game UI and nameplates stay out of the generated frames.
 - A low-latency frame limiter. It replaces the game's 60/30 fps limit.
 
 ## Usage
@@ -21,6 +21,12 @@ For native DLSS, select NVIDIA DLSS in the game's graphics settings and in Upsca
 
 For FSR or XeSS through UpscaleBuddy, select AMD FSR in the game's graphics settings.
 
+On NVIDIA, turn off frame generation to switch **Frame generator**. FSR is the default. DLSS 2x uses the game thread for both presents. If NGX can't start, the plugin switches to FSR and shows the reason. Turn frame generation off and back on to retry.
+
+## Building with DLSS frame generation
+
+After building the shaders, run `./Ngx/Build-Dlssg.ps1 -Sdk <DLSS SDK checkout>` in an x64 Visual Studio developer PowerShell, then build the plugin. The release build uses [DLSS SDK 310.9.16](https://github.com/NVIDIA/DLSS/tree/v310.9.16).
+
 ## License
 
-MIT. See [LICENSE](LICENSE). FidelityFX and XeSS have their own licenses in `Shaders/`.
+MIT. See [LICENSE](LICENSE). FidelityFX and XeSS have their own licenses in `Shaders/`. The NVIDIA components are covered by the [NVIDIA SDK license](https://github.com/NVIDIA/DLSS/blob/v310.9.16/LICENSE.txt) included with the build.

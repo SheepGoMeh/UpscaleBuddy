@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Threading;
 
 
@@ -9,6 +10,7 @@ using TerraFX.Interop.DirectX;
 using UpscaleBuddy.D3D12;
 using UpscaleBuddy.Ffx;
 using UpscaleBuddy.FrameGeneration;
+using UpscaleBuddy.Ngx;
 
 using Device = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Device;
 using KernelTexture = FFXIVClientStructs.FFXIV.Client.Graphics.Kernel.Texture;
@@ -26,6 +28,7 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 	private IFrameGenerator? generator;
 	private uint width, height, maxRenderWidth, maxRenderHeight;
 	private bool failed;
+	private string? dlssFailure;
 	private int skipped;
 
 	// Only the render thread uses these fields. Each device has one bridge, one calibration and one LUT set.
@@ -75,13 +78,28 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 	/// <summary>Main thread. True when frame generation is on and not paused</summary>
 	public bool Enabled => configuration.FrameGeneration && !this.Paused;
 
-	internal FrameGenerationQueue Queue => ResolveQueue(configuration.FrameGenerationQueue, dlssPath.NvidiaAdapter);
+	private bool UseDlss => configuration.FrameGenerator == FrameGenerator.Dlss && dlssPath.NvidiaAdapter;
+
+	internal FrameGenerationQueue Queue => this.UseDlss ? FrameGenerationQueue.GameThread
+		: ResolveQueue(configuration.FrameGenerationQueue, dlssPath.NvidiaAdapter);
 
 	internal static FrameGenerationQueue ResolveQueue(FrameGenerationQueue queue, bool nvidia) =>
 		queue == FrameGenerationQueue.Auto && nvidia ? FrameGenerationQueue.GameThread : queue;
 
 	/// <summary>Main thread. Marks this frame as not generated, so the next Generate resets the history</summary>
 	public void Skip() => Interlocked.Exchange(ref this.skipped, 1);
+
+	// No render callback runs while frame generation is off.
+	internal void OnDisabled()
+	{
+		this.Async = false;
+		this.Deciding = false;
+		this.failed = false;
+		this.asyncFailed = false;
+		this.dlssFailure = null;
+		if (this.generator != null)
+			this.Release("Off");
+	}
 
 	/// <summary>Call on the main thread, before the UI pass.</summary>
 	public void UpdateMode(bool presenterUsable, bool presenterProbing)
@@ -143,9 +161,25 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 				return false;
 			}
 
-			this.Fit(context, scene->ActualWidth, scene->ActualHeight, inputs);
-			this.generator!.Generate(context, inputs, (ID3D11Texture2D*)output->D3D11Texture2D);
-			this.Status = $"On, {this.generator.Name}";
+			bool dlss = this.UseDlss && this.dlssFailure == null;
+			ID3D11Texture2D* result = (ID3D11Texture2D*)output->D3D11Texture2D;
+			try
+			{
+				this.Fit(context, scene->ActualWidth, scene->ActualHeight, inputs, dlss);
+				this.generator!.Generate(context, inputs, result);
+			}
+			catch (Exception e) when (dlss && this.bridge is { DeviceLost: false })
+			{
+				this.dlssFailure = e.Message;
+				Service.PluginLog.Warning(e, "DLSS frame generation failed, switching to FSR");
+				this.Release(null);
+				this.Fit(context, scene->ActualWidth, scene->ActualHeight, inputs, false);
+				this.generator!.Generate(context, inputs, result);
+			}
+
+			this.Status = this.dlssFailure == null
+				? $"On, {this.generator.Name}"
+				: $"On, {this.generator.Name}. DLSS unavailable: {this.dlssFailure}";
 			return true;
 		}
 		catch (Exception e)
@@ -223,9 +257,7 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 	{
 		if (!configuration.FrameGeneration)
 		{
-			this.failed = false;
-			this.asyncFailed = false;
-			this.Release("Off");
+			this.OnDisabled();
 			this.ReleaseAsync();
 			inputs = default;
 			return false;
@@ -233,6 +265,7 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 
 		if (!dlssPath.TakeFrame(out inputs) || inputs.Depth == null || inputs.MotionVectors == null)
 		{
+			this.Skip();
 			this.Status =
 				"Waiting for the upscaler. Set the game's upscaling to AMD FSR, or to NVIDIA DLSS with the DLSS entry selected above.";
 			return false;
@@ -254,10 +287,10 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 		Service.PluginLog.Error(e, "Frame generation failed, repeating frames until it's turned off and on again");
 	}
 
-	private void Fit(ID3D11DeviceContext* context, uint sceneWidth, uint sceneHeight, in FrameInputs inputs)
+	private void Fit(ID3D11DeviceContext* context, uint sceneWidth, uint sceneHeight, in FrameInputs inputs, bool dlss)
 	{
 		D3D11_TEXTURE2D_DESC depth = Dx.GetDesc(inputs.Depth);
-		if (this.generator != null && sceneWidth == this.width && sceneHeight == this.height &&
+		if (this.generator != null && (this.generator is DlssFrameGenerator) == dlss && sceneWidth == this.width && sceneHeight == this.height &&
 		    depth.Width == this.maxRenderWidth && depth.Height == this.maxRenderHeight)
 			return;
 
@@ -267,7 +300,10 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 		try
 		{
 			this.bridge = new Bridge(device);
-			this.generator = new FfxFrameGenerator(this.bridge, sceneWidth, sceneHeight, depth.Width, depth.Height, inputs.InfiniteFar);
+			this.generator = dlss
+				? new DlssFrameGenerator(this.bridge, context, sceneWidth, sceneHeight, depth.Width, depth.Height,
+					Service.PluginInterface.AssemblyLocation.DirectoryName!, Path.Combine(Service.PluginInterface.ConfigDirectory.FullName, "NGX"))
+				: new FfxFrameGenerator(this.bridge, sceneWidth, sceneHeight, depth.Width, depth.Height, inputs.InfiniteFar);
 			this.width = sceneWidth;
 			this.height = sceneHeight;
 			this.maxRenderWidth = depth.Width;

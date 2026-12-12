@@ -196,7 +196,11 @@ public unsafe class FramePacer: IDisposable
 			ticket = null;
 		}
 		if (!generate && game)
+		{
 			this.uiLayer.DiscardRegenerated();
+			if (!this.configuration.FrameGeneration)
+				this.frameGeneration.OnDisabled();
+		}
 		bool effects = game && this.reShade.TakeRendered();
 
 		int rate = generate ? generated : this.LimitedRate(device);

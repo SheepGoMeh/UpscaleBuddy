@@ -32,6 +32,26 @@ jobs:
         shell: pwsh
         run: ./Shaders/Build-Shaders.ps1 -Sdk fidelityfx -Xess xess
 
+      - uses: actions/checkout@v4
+        with:
+          repository: NVIDIA/DLSS
+          ref: v310.9.16
+          path: dlss
+          sparse-checkout: |
+            include
+            lib/Windows_x86_64/x64/nvsdk_ngx_s.lib
+            lib/Windows_x86_64/rel/nvngx_dlssg.dll
+            LICENSE.txt
+          sparse-checkout-cone-mode: false
+
+      - name: Build DLSS frame generation
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          ./Ngx/Build-Dlssg.ps1 -Sdk dlss
+
       - uses: actions/upload-artifact@v4
         with:
           name: shaders

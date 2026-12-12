@@ -115,11 +115,7 @@ public unsafe class FfxFrameGenerator: IFrameGenerator
 	private readonly Bridge bridge;
 	private readonly uint width, height;
 	private nint context;
-	private ulong frameId;
-	private bool first = true;
-
-	// Created on the first frame, in the inputs' formats
-	private Twin? scene, output, depth, motionVectors;
+	private readonly GenerationTextures textures;
 
 	/// <summary>The caller owns the bridge. The bridge must outlive the generator.</summary>
 	public FfxFrameGenerator(Bridge bridge, uint width, uint height, uint maxRenderWidth, uint maxRenderHeight, bool infiniteFar)
@@ -128,6 +124,7 @@ public unsafe class FfxFrameGenerator: IFrameGenerator
 		this.height = height;
 		Load(FrameGenerationDll);
 		this.bridge = bridge;
+		this.textures = new GenerationTextures(bridge, width, height);
 		try
 		{
 			BackendDx12 backend = new() { Header = { Type = DescBackendDx12 }, Device = this.bridge.Device12 };
@@ -158,31 +155,8 @@ public unsafe class FfxFrameGenerator: IFrameGenerator
 
 	public string Name { get; } = "FSR frame generation (AMD)";
 
-	public void Generate(ID3D11DeviceContext* d3d11, in FrameInputs inputs, ID3D11Texture2D* result)
-	{
-		D3D11_TEXTURE2D_DESC depthDesc = Dx.GetDesc(inputs.Depth);
-		D3D11_TEXTURE2D_DESC motionDesc = Dx.GetDesc(inputs.MotionVectors);
-		Twin sceneTwin = this.scene ??= this.bridge.CreateTwin(DXGI_FORMAT_B8G8R8A8_UNORM, this.width, this.height);
-		Twin outputTwin = this.output ??= this.bridge.CreateTwin(DXGI_FORMAT_B8G8R8A8_UNORM, this.width, this.height);
-		Twin depthTwin = this.depth ??= this.bridge.CreateTwin(DXGI_FORMAT_R32_FLOAT, depthDesc.Width, depthDesc.Height);
-		Twin? directMotion = this.bridge.Direct(inputs.MotionVectors);
-		Twin motionTwin = directMotion ?? (this.motionVectors ??= this.bridge.CreateTwin(motionDesc.Format, motionDesc.Width, motionDesc.Height));
-
-		// D3D11 copies the inputs into the twins, unless D3D12 reads them directly
-		Bridge.Copy(d3d11, sceneTwin.Texture11, inputs.Scene, sceneTwin.Input);
-		if (directMotion == null)
-			Bridge.Copy(d3d11, motionTwin.Texture11, inputs.MotionVectors, motionTwin.Input);
-		this.bridge.CopyDepth(d3d11, inputs.Depth, depthTwin, inputs.RenderWidth, inputs.RenderHeight);
-
-		FrameInputs frame = inputs;
-		bool reset = inputs.Reset || this.first;
-		this.first = false;
-		ulong id = ++this.frameId;
-		GenerationResources resources = new(sceneTwin.Input, depthTwin.Input, motionTwin.Input, outputTwin.Input);
-		this.bridge.Execute(d3d11, list => this.Record(list, frame, resources, reset, id), false);
-
-		Bridge.Copy(d3d11, result, outputTwin.Texture11, outputTwin.Input);
-	}
+	public void Generate(ID3D11DeviceContext* d3d11, in FrameInputs inputs, ID3D11Texture2D* result) =>
+		this.textures.Generate(this, d3d11, inputs, result);
 
 	public void Record(ID3D12GraphicsCommandList* list, in FrameInputs frame, in GenerationResources resources, bool reset, ulong frameId)
 	{
@@ -242,11 +216,7 @@ public unsafe class FfxFrameGenerator: IFrameGenerator
 	{
 		this.bridge.WaitIdle();
 		Destroy(ref this.context);
-		Bridge.Release(this.scene);
-		Bridge.Release(this.output);
-		Bridge.Release(this.depth);
-		Bridge.Release(this.motionVectors);
-		this.scene = this.output = this.depth = this.motionVectors = null;
+		this.textures.Dispose();
 		GC.SuppressFinalize(this);
 	}
 }

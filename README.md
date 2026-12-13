@@ -27,7 +27,7 @@ On supported GPUs, enable **Dynamic multi-frame generation** to increase the mul
 
 ## Building with DLSS frame generation
 
-After building the shaders, run `./Ngx/Build-Dlssg.ps1 -Sdk <DLSS SDK checkout>` in an x64 Visual Studio developer PowerShell, then build the plugin. The release build uses [DLSS SDK 310.9.16](https://github.com/NVIDIA/DLSS/tree/v310.9.16).
+After building the shaders, copy `lib/Windows_x86_64/rel/nvngx_dlssg.dll` and `LICENSE.txt` from [DLSS SDK 310.9.16](https://github.com/NVIDIA/DLSS/tree/v310.9.16) into `Shaders/Compiled`. Rename the license to `LICENSE-NVIDIA.txt` before building. The experimental Windows x64 backend uses the installed NVIDIA driver for NGX. No C++ build step is needed.
 
 ## License
 

@@ -22,8 +22,7 @@ namespace UpscaleBuddy.Game;
 /// Replaces the game's frame limiter. The game sleeps inside SwapChain.Present after it builds the frame. Thus the
 /// frame that reaches the screen is a whole sleep old. This class sleeps after Framework.Tick, before the next message
 /// pump and input read. The sleep length makes the frame complete just in time for an absolute Present schedule.
-/// Frame generation: the base rate is refresh/2. The class presents the generated frame first and the real frame half
-/// a frame later.
+/// Generated frames are presented in order, followed by the real frame.
 /// </summary>
 public unsafe class FramePacer: IDisposable
 {
@@ -48,6 +47,10 @@ public unsafe class FramePacer: IDisposable
 	private readonly Hook<PresentDelegate>? presentHook;
 	private readonly Presenter presenter;
 	private readonly HighResolutionTimer timer = new();
+	private readonly DynamicMultiplier dynamicMultiplier = new();
+	private long lastFrame;
+	private double averagePeriod;
+	public double RenderedFps => this.averagePeriod > 0 ? Stopwatch.Frequency / this.averagePeriod : 0;
 
 	private readonly Action presentWithoutLimit;
 	private SwapChain* presenting;
@@ -145,7 +148,7 @@ public unsafe class FramePacer: IDisposable
 	}
 
 	/// <summary>
-	/// Frame generation's rendered rate. The display shows frames at twice this rate. The value is 0 when frame
+	/// Frame generation's target rendered rate. The value is 0 when frame
 	/// generation is off or paused, or when the refresh rate is unknown.
 	/// </summary>
 	public int GenerationRate
@@ -153,7 +156,7 @@ public unsafe class FramePacer: IDisposable
 		get
 		{
 			Device* device = Device.Instance();
-			return this.frameGeneration.Enabled && device != null ? this.GeneratedRate(device) : 0;
+			return this.frameGeneration.Enabled && device != null ? this.Target(device) / this.frameGeneration.Multiplier : 0;
 		}
 	}
 
@@ -173,9 +176,19 @@ public unsafe class FramePacer: IDisposable
 	private void PresentDetour(SwapChain* swapChain)
 	{
 		Device* device = Device.Instance();
-		int generated = this.frameGeneration.Enabled ? this.GeneratedRate(device) : 0;
-		bool generate = generated != 0;
 		bool game = swapChain == device->SwapChain;
+		int target = this.frameGeneration.Enabled ? this.Target(device) : 0;
+		int multiplier = game && target >= 6 ? Math.Max(2, this.uiLayer.ReadyCount + 1) : 2;
+		int generated = target / multiplier;
+		bool generate = generated != 0;
+		bool dynamic = generate && game && this.frameGeneration.Dynamic;
+		if (game && !dynamic && this.lastFrame != 0)
+		{
+			this.dynamicMultiplier.Reset();
+			this.frameGeneration.Multiplier = 2;
+			this.lastFrame = 0;
+			this.averagePeriod = 0;
+		}
 		if (!generate)
 			this.presenter.ResetFailure();
 
@@ -196,7 +209,11 @@ public unsafe class FramePacer: IDisposable
 			ticket = null;
 		}
 		if (!generate && game)
+		{
 			this.uiLayer.DiscardRegenerated();
+			if (!this.configuration.FrameGeneration)
+				this.frameGeneration.OnDisabled();
+		}
 		bool effects = game && this.reShade.TakeRendered();
 
 		int rate = generate ? generated : this.LimitedRate(device);
@@ -210,11 +227,16 @@ public unsafe class FramePacer: IDisposable
 
 		long now = Stopwatch.GetTimestamp();
 		ScanOut? vblanks = this.ScanOutFor(device);
-		int refreshes = vblanks != null ? RefreshesPerFrame(vblanks, rate) : 0;
+		int refreshes = vblanks != null ? RefreshesPerFrame(vblanks, multiplier > 2 ? target : rate) : 0;
+		if (multiplier > 2)
+			refreshes *= multiplier;
 		ScanOut? grid = refreshes > 0 ? vblanks : null;
-		long period = grid != null ? (long)Math.Round(refreshes * grid.Period) : Stopwatch.Frequency / rate;
+		long period = grid != null ? (long)Math.Round(refreshes * grid.Period)
+			: multiplier > 2 ? Stopwatch.Frequency * multiplier / target : Stopwatch.Frequency / rate;
 		uint syncInterval = this.configuration.FrameGenerationVsync ? 1u : 0u;
 		long frameWork = this.tickStart != 0 ? now - this.tickStart : 0;
+		if (dynamic)
+			this.UpdateMultiplier(target, now, frameWork);
 		if (this.tickStart != 0)
 		{
 			this.work[this.workIndex] = frameWork;
@@ -229,11 +251,8 @@ public unsafe class FramePacer: IDisposable
 		else
 			this.ResetHeadroom();
 
-		// Align again on the first frame, or when the pacer is behind by more than the second Present's slot. In
-		// that case the second Present would go out right after the first in the same vblank. Then the generated
-		// frame would not show. On a refresh grid, every frame snaps to the nearest vblank, because the reported refresh
-		// period can be the nominal one.
-		long behind = generate ? period / 2 : period;
+		// Resync after missing an entire display slot.
+		long behind = generate ? period / multiplier : period;
 		bool carrierPhase = threaded && asyncFrame;
 		long offset = carrierPhase ? CarrierAfterVBlank : generate && syncInterval == 0 ? FlipAfterVBlank : -VBlankLead;
 		if (this.deadline == 0 || now - this.deadline > behind || offset != this.deadlineOffset)
@@ -282,8 +301,13 @@ public unsafe class FramePacer: IDisposable
 		if (generate)
 		{
 			device->FrameRateLimitPresetPresent = syncInterval;
-			(long first, long second) = this.PresentTwice(device, swapChain, period, syncInterval, effects, probe);
-			this.halves[this.halfIndex] = Math.Max(first, frameWork + second);
+			if (multiplier > 2)
+				this.PresentMultiple(device, swapChain, multiplier, period, frameWork, effects);
+			else
+			{
+				(long first, long second) = this.PresentTwice(device, swapChain, period, syncInterval, effects, probe);
+				this.halves[this.halfIndex] = Math.Max(first, frameWork + second);
+			}
 			this.halfIndex = (this.halfIndex + 1) % this.halves.Length;
 		}
 		else
@@ -378,15 +402,58 @@ public unsafe class FramePacer: IDisposable
 		this.KeepingUp = true;
 	}
 
-	/// <summary>
-	/// Returns half the target. The target is the refresh rate unless the configuration sets it lower. The display
-	/// shows frames at twice this rate. The game's limit does not apply.
-	/// </summary>
-	private int GeneratedRate(Device* device)
+	private int Target(Device* device)
 	{
 		int refresh = device->FrameRate;
 		int target = this.configuration.FrameGenerationTarget;
-		return (target > 0 && target < refresh ? target : refresh) / 2;
+		return target > 0 && target < refresh ? target : refresh;
+	}
+
+	private void UpdateMultiplier(int target, long now, long work)
+	{
+		long elapsed = now - this.lastFrame;
+		if (this.lastFrame != 0 && elapsed > 0 && elapsed < Stopwatch.Frequency / 4)
+			this.averagePeriod = this.averagePeriod == 0 ? elapsed : this.averagePeriod * 0.9 + elapsed * 0.1;
+		else
+			this.averagePeriod = 0;
+
+		this.lastFrame = now;
+		int limit = DynamicMultiplier.Limit(target, this.configuration.MinRenderedFps, this.configuration.MaxMultiplier,
+			this.frameGeneration.SupportedMultiplier);
+		int next = this.dynamicMultiplier.Update(target, limit, (double)now / Stopwatch.Frequency, (double)work / Stopwatch.Frequency);
+		if (next == this.frameGeneration.Multiplier)
+			return;
+
+		Service.PluginLog.Information($"DLSS frame generation {this.frameGeneration.Multiplier}x to {next}x at {target} fps target");
+		this.frameGeneration.Multiplier = next;
+		this.ResetHeadroom();
+	}
+
+	private void PresentMultiple(Device* device, SwapChain* swapChain, int multiplier, long period, long work, bool effects)
+	{
+		ID3D11DeviceContext* context = (ID3D11DeviceContext*)device->D3D11DeviceContext;
+		ID3D11Texture2D* backBuffer = (ID3D11Texture2D*)swapChain->BackBuffer->D3D11Texture2D;
+		this.Hold(context, backBuffer);
+		context->CopyResource((ID3D11Resource*)this.held, (ID3D11Resource*)backBuffer);
+
+		long spacing = DynamicMultiplier.Spacing(period, multiplier, work);
+		for (int i = 0; i < multiplier - 1; ++i)
+		{
+			if (!this.uiLayer.CopyRegenerated(swapChain, i))
+				break;
+			if (i != 0)
+			{
+				this.timer.Wait(this.deadline + i * spacing);
+				if (effects)
+					this.reShade.SkipNextPresent();
+			}
+			this.presentHook!.Original(swapChain);
+		}
+		context->CopyResource((ID3D11Resource*)backBuffer, (ID3D11Resource*)this.held);
+		this.timer.Wait(this.deadline + (multiplier - 1) * spacing);
+		if (effects)
+			this.reShade.SkipNextPresent();
+		this.presentHook!.Original(swapChain);
 	}
 
 	/// <summary>Returns the 60/30 fps option only when it is below the refresh rate, like the game's limiter</summary>

@@ -30,12 +30,14 @@ public unsafe struct FrameInputs
 }
 
 /// <summary>All textures are in COMMON state.</summary>
-public readonly struct GenerationResources(Input scene, Input depth, Input motionVectors, Input output)
+public readonly struct GenerationResources(Input scene, Input depth, Input motionVectors, Input output, int count = 1, int index = 1)
 {
 	public readonly Input Scene = scene;
 	public readonly Input Depth = depth; // R32_FLOAT
 	public readonly Input MotionVectors = motionVectors;
 	public readonly Input Output = output; // The size and format of Scene
+	public readonly int Count = count;
+	public readonly int Index = index; // One-based within a pair of real frames.
 }
 
 /// <summary>A frame generation library. It makes frames between the previous call's scene and this call's.</summary>
@@ -47,6 +49,6 @@ public unsafe interface IFrameGenerator: IDisposable
 	/// <summary>Call on the render thread. output has the size and format of inputs.Scene.</summary>
 	void Generate(ID3D11DeviceContext* context, in FrameInputs inputs, ID3D11Texture2D* output);
 
-	/// <summary>Only one thread at a time can call this method. frameId increases by one for each call.</summary>
+	/// <summary>Calls are serialized. Outputs from the same pair share one frameId.</summary>
 	void Record(ID3D12GraphicsCommandList* list, in FrameInputs inputs, in GenerationResources resources, bool reset, ulong frameId);
 }

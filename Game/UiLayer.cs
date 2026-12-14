@@ -116,13 +116,14 @@ public unsafe class UiLayer: IDisposable
 	private volatile nint layer;
 	private readonly KernelTexture*[] scenes = new KernelTexture*[2];
 	private int sceneIndex;
-	private KernelTexture* regeneratedSource;
-	private KernelTexture* regeneratedTarget;
-	private KernelTexture* regenerated; // Not owned. The target when ToneAdjust is on, the source when it is off
+	private readonly KernelTexture*[] sources = new KernelTexture*[5];
+	private readonly KernelTexture*[] targets = new KernelTexture*[5];
+	private readonly KernelTexture*[] regenerated = new KernelTexture*[5]; // Not owned
 	private volatile bool stopped;
 
-	// 1 when the regenerated textures hold the frame being presented. Regenerate sets it. The next Present clears it.
+	// Published as a batch after all UI draws.
 	private int ready;
+	internal int ReadyCount => Volatile.Read(ref this.ready);
 
 	// Render thread
 	private nint drawn;
@@ -170,12 +171,15 @@ public unsafe class UiLayer: IDisposable
 	/// regenerated frame is generated or repeated and has the UI. ToneAdjust finished it.
 	/// </summary>
 	/// <returns>False when the presented frame has no regenerated frame.</returns>
-	public bool CopyRegenerated(SwapChain* swapChain)
+	public bool CopyRegenerated(SwapChain* swapChain, int index = 0)
 	{
-		if (Interlocked.Exchange(ref this.ready, 0) == 0 || this.regenerated == null || this.stopped)
+		int count = this.ReadyCount;
+		if ((uint)index >= (uint)count || this.regenerated[index] == null || this.stopped)
 			return false;
 
-		this.Copy((ID3D11DeviceContext*)Device.Instance()->D3D11DeviceContext, swapChain->BackBuffer, this.regenerated);
+		this.Copy((ID3D11DeviceContext*)Device.Instance()->D3D11DeviceContext, swapChain->BackBuffer, this.regenerated[index]);
+		if (index + 1 == count)
+			this.DiscardRegenerated();
 		return true;
 	}
 
@@ -202,7 +206,9 @@ public unsafe class UiLayer: IDisposable
 		if (ui == null || !generate)
 		{
 			this.runner.Skip();
-			this.regenerated = null;
+			this.DiscardRegenerated();
+			if (!this.configuration.FrameGeneration)
+				this.ReleaseOutputs(1);
 		}
 
 		if (ui == null)
@@ -277,15 +283,23 @@ public unsafe class UiLayer: IDisposable
 		PostEffectManager* postEffects = PostEffectManager.Instance();
 		ToneSettings tone = ToneParameters();
 		KernelTexture* backBuffer = Device.Instance()->SwapChain->BackBuffer;
-		KernelTexture* source = null;
-		KernelTexture* finished = null;
+		int count = 0;
 		if (scene != null && !async)
 		{
-			source = this.Fit(ref this.regeneratedSource, target->ActualWidth, target->ActualHeight);
-			finished = tone.Active ? this.Fit(ref this.regeneratedTarget, backBuffer->ActualWidth, backBuffer->ActualHeight) : source;
+			int requested = this.runner.Outputs;
+			this.ReleaseOutputs(requested);
+			for (int i = 0; i < requested; ++i)
+			{
+				KernelTexture* source = this.Fit(ref this.sources[i], target->ActualWidth, target->ActualHeight);
+				if (source == null)
+					break;
+				this.regenerated[i] = tone.Active
+					? this.Fit(ref this.targets[i], backBuffer->ActualWidth, backBuffer->ActualHeight) : source;
+				if (this.regenerated[i] == null)
+					break;
+				++count;
+			}
 		}
-
-		this.regenerated = finished;
 
 		Context* context = ThreadLocals.ThreadLocalInstance()->GraphicsKernelContext;
 		uint sortKey = context->SortKey;
@@ -301,13 +315,21 @@ public unsafe class UiLayer: IDisposable
 		// Frame generation libraries change state freely. The game resets its state cache around the callback, like
 		// for DLSS.
 		context->SortKey = top | AfterToneAdjust;
-		this.QueueCallback(context, this.regenerateFunction, generate,
-		[
-			(nint)ui, (nint)scene, (nint)source, async ? 1 : 0, BitConverter.SingleToInt32Bits(tone.Exponent),
-			BitConverter.SingleToInt32Bits(tone.Strength), tone.LutIndex, tone.Active ? 1 : 0,
-		]);
-		if (source != null && tone.Active && finished != null)
-			this.QueueToneAdjust(postEffects, source, finished);
+		Span<nint> args = stackalloc nint[8 + count];
+		args[0] = (nint)ui;
+		args[1] = (nint)scene;
+		args[2] = count;
+		args[3] = async ? 1 : 0;
+		args[4] = BitConverter.SingleToInt32Bits(tone.Exponent);
+		args[5] = BitConverter.SingleToInt32Bits(tone.Strength);
+		args[6] = tone.LutIndex;
+		args[7] = tone.Active ? 1 : 0;
+		for (int i = 0; i < count; ++i)
+			args[8 + i] = (nint)this.sources[i];
+		this.QueueCallback(context, this.regenerateFunction, generate, args);
+		if (tone.Active)
+			for (int i = 0; i < count; ++i)
+				this.QueueToneAdjust(postEffects, this.sources[i], this.regenerated[i]);
 
 		context->SortKey = sortKey;
 		context->ViewIndex = view;
@@ -470,8 +492,7 @@ public unsafe class UiLayer: IDisposable
 	}
 
 	/// <summary>
-	/// Runs on the render thread, after ToneAdjust. The arguments are ui, scene, source, async, exponent bits, strength
-	/// bits, LUT index and ToneAdjust active.
+	/// Runs after ToneAdjust. The source pointers follow the eight fixed arguments.
 	/// </summary>
 	private void Regenerate(nint* arguments)
 	{
@@ -480,7 +501,7 @@ public unsafe class UiLayer: IDisposable
 
 		KernelTexture* ui = (KernelTexture*)arguments[0];
 		KernelTexture* scene = (KernelTexture*)arguments[1];
-		KernelTexture* source = (KernelTexture*)arguments[2];
+		int count = (int)arguments[2];
 		ID3D11DeviceContext* context = (ID3D11DeviceContext*)Device.Instance()->D3D11DeviceContext;
 		if (arguments[3] != 0 && scene != null)
 		{
@@ -492,13 +513,22 @@ public unsafe class UiLayer: IDisposable
 			};
 			this.runner.Submit(context, scene, ui, this.composited, finish, (int)arguments[6]);
 		}
-		else if (source != null && scene != null)
+		else if (count > 0 && scene != null)
 		{
-			if (!this.runner.Generate(context, scene, source))
-				context->CopyResource((ID3D11Resource*)source->D3D11Texture2D, (ID3D11Resource*)scene->D3D11Texture2D);
+			KernelTexture** sources = (KernelTexture**)(arguments + 8);
+			Span<nint> outputs = stackalloc nint[count];
+			for (int i = 0; i < count; ++i)
+				outputs[i] = (nint)sources[i]->D3D11Texture2D;
+			int generated = this.runner.GenerateBatch(context, scene, outputs);
+			if (generated == 0)
+			{
+				context->CopyResource((ID3D11Resource*)outputs[0], (ID3D11Resource*)scene->D3D11Texture2D);
+				generated = 1;
+			}
 			if (this.composited)
-				this.Draw(context, source, ui, true);
-			Interlocked.Exchange(ref this.ready, 1);
+				for (int i = 0; i < generated; ++i)
+					this.Draw(context, sources[i], ui, true);
+			Interlocked.Exchange(ref this.ready, generated);
 		}
 
 		if (this.composited)
@@ -594,14 +624,23 @@ public unsafe class UiLayer: IDisposable
 		Release(ref current);
 		Release(ref this.scenes[0]);
 		Release(ref this.scenes[1]);
-		this.regenerated = null;
-		Release(ref this.regeneratedTarget);
-		Release(ref this.regeneratedSource);
+		this.DiscardRegenerated();
+		this.ReleaseOutputs(0);
 
 		Dx.Release(this.readableView);
 		Dx.Release(this.readable);
 		this.blend.Dispose();
 		GC.SuppressFinalize(this);
+	}
+
+	private void ReleaseOutputs(int from)
+	{
+		for (int i = from; i < this.sources.Length; ++i)
+		{
+			Release(ref this.targets[i]);
+			Release(ref this.sources[i]);
+			this.regenerated[i] = null;
+		}
 	}
 
 	private static void Release(ref KernelTexture* texture)

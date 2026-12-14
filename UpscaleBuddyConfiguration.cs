@@ -27,6 +27,12 @@ public enum Upscaler
 	NvidiaDlss,
 }
 
+public enum FrameGenerator
+{
+	Fsr,
+	Dlss,
+}
+
 public enum FrameGenerationQueue
 {
 	// Use the game thread on NVIDIA.
@@ -79,6 +85,10 @@ public class UpscaleBuddyConfiguration: IPluginConfiguration
 
 	// A generated frame before each real one, rendered at half the target
 	public bool FrameGeneration;
+	public FrameGenerator FrameGenerator = FrameGenerator.Fsr;
+	public bool DynamicDlss;
+	public int MaxMultiplier = 6;
+	public int MinRenderedFps = 30;
 
 	// Frames shown per second with frame generation, 0 = the display's refresh rate
 	public int FrameGenerationTarget;

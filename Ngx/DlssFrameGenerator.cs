@@ -25,6 +25,13 @@ public sealed unsafe class DlssFrameGenerator: IFrameGenerator
 	private readonly ID3D12Resource* skip, predicate;
 	private bool skipped, disposed;
 
+	/// <summary>The arguments of the create recording</summary>
+	private struct CreateState
+	{
+		public DlssFrameGenerator Generator;
+		public ID3D12Resource* Zero;
+	}
+
 	public DlssFrameGenerator(Bridge bridge, ID3D11DeviceContext* context, uint width, uint height, uint maxWidth, uint maxHeight,
 		string directory, string cache)
 	{
@@ -48,10 +55,11 @@ public sealed unsafe class DlssFrameGenerator: IFrameGenerator
 			this.ngx.Parameters->SetUInt("DLSSG.InternalWidth", maxWidth);
 			this.ngx.Parameters->SetUInt("DLSSG.InternalHeight", maxHeight);
 			this.ngx.Parameters->SetUInt("DLSSG.DynamicResolution", 1);
-			bridge.Execute(context, list =>
+			CreateState state = new() { Generator = this, Zero = zero };
+			bridge.Execute(context, state, static (ID3D12GraphicsCommandList* list, in CreateState s) =>
 			{
-				list->CopyBufferRegion(this.predicate, 0, zero, 0, 8);
-				this.ngx.Create(list);
+				list->CopyBufferRegion(s.Generator.predicate, 0, s.Zero, 0, 8);
+				s.Generator.ngx.Create(list);
 			}, false);
 			bridge.WaitIdle();
 		}

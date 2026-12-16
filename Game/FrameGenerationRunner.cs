@@ -33,6 +33,9 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 	private volatile int supportedMultiplier;
 	private int skipped;
 
+	// Status while a generator runs, built when the generator is created
+	private string runningStatus = "", asyncRunningStatus = "";
+
 	// Only the render thread uses these fields. Each device has one bridge, one calibration and one LUT set.
 	private Bridge? asyncBridge;
 	private FinishMeasurement? measurement;
@@ -157,6 +160,9 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 	/// </summary>
 	public int GenerateBatch(ID3D11DeviceContext* context, KernelTexture* scene, ReadOnlySpan<nint> outputs)
 	{
+#if DEBUG
+		using PerfLog.Scope perf = PerfLog.Measure(PerfLog.Probe.FrameGenerationSync);
+#endif
 		if (outputs.IsEmpty || !this.TakeInputs(scene, out FrameInputs inputs))
 			return 0;
 
@@ -187,9 +193,7 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 			this.Fit(context, scene->ActualWidth, scene->ActualHeight, inputs, false);
 			this.generator!.Generate(context, inputs, (ID3D11Texture2D*)outputs[0]);
 
-			this.Status = this.dlssFailure == null
-				? $"On, {this.generator.Name}"
-				: $"On, {this.generator.Name}. DLSS unavailable: {this.dlssFailure}";
+			this.Status = this.runningStatus;
 			return 1;
 		}
 		catch (Exception e)
@@ -226,6 +230,9 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 	public GenerationTicket? Submit(ID3D11DeviceContext* context, KernelTexture* scene, KernelTexture* ui, bool uiDrawn, in FinishConstants finish,
 		int lutIndex)
 	{
+#if DEBUG
+		using PerfLog.Scope perf = PerfLog.Measure(PerfLog.Probe.FrameGenerationSubmit);
+#endif
 		if (!this.TakeInputs(scene, out FrameInputs inputs))
 			return null;
 
@@ -265,7 +272,7 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 				this.pendingTicket = ticket;
 			}
 
-			this.Status = $"On, {generator.Name}, async on the compute queue";
+			this.Status = this.asyncRunningStatus;
 			return ticket;
 		}
 		catch (Exception e)
@@ -340,6 +347,9 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 			this.supportedMultiplier = this.generator is DlssFrameGenerator nvidia
 				? this.multiFrameFailure == null ? nvidia.MaximumMultiplier : 2
 				: 0;
+			this.runningStatus = this.dlssFailure == null
+				? $"On, {this.generator.Name}"
+				: $"On, {this.generator.Name}. DLSS unavailable: {this.dlssFailure}";
 			this.width = sceneWidth;
 			this.height = sceneHeight;
 			this.maxRenderWidth = depth.Width;
@@ -380,6 +390,7 @@ public unsafe class FrameGenerationRunner(UpscaleBuddyConfiguration configuratio
 
 			this.asyncGenerator = new AsyncGenerator(this.asyncBridge, this.calibration, this.luts, sceneWidth, sceneHeight, depth.Width, depth.Height,
 				inputs.InfiniteFar);
+			this.asyncRunningStatus = $"On, {this.asyncGenerator.Name}, async on the compute queue";
 			this.width = sceneWidth;
 			this.height = sceneHeight;
 			this.maxRenderWidth = depth.Width;
